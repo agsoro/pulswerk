@@ -702,6 +702,8 @@ namespace Pulswerk.Dashboard.Controllers
                 id = d.Id,
                 name = d.Name,
                 description = d.Description,
+                category = d.Category,
+                sortOrder = d.SortOrder,
                 createdAt = d.CreatedAt,
                 updatedAt = d.UpdatedAt,
                 widgets = d.Widgets.Select(w => new
@@ -731,7 +733,7 @@ namespace Pulswerk.Dashboard.Controllers
             if (req == null || string.IsNullOrWhiteSpace(req.Name))
                 return BadRequest("Name is required");
 
-            var dash = _store.Create(req.Name, req.Description ?? "");
+            var dash = _store.Create(req.Name, req.Description ?? "", req.Category);
             return Ok(dash);
         }
 
@@ -745,6 +747,33 @@ namespace Pulswerk.Dashboard.Controllers
                 return BadRequest("Invalid dashboard");
 
             bool ok = _store.Save(dash);
+            return Ok(new { success = ok });
+        }
+
+        [HttpPost("dashboards/reorder")]
+        public IActionResult ReorderDashboards([FromBody] ReorderDashboardsRequestDto req)
+        {
+            if (!DashboardAuth.CanEditDashboard(HttpContext, _data.Config.Server))
+                return StatusCode(403);
+
+            if (req == null || req.Items == null)
+                return BadRequest("Invalid reorder payload");
+
+            var items = req.Items.Select(i => (i.Id, i.Category, i.SortOrder)).ToList();
+            _store.Reorder(items, req.CategoryOrder);
+            return Ok(new { success = true });
+        }
+
+        [HttpPost("dashboards/rename-category")]
+        public IActionResult RenameDashboardCategory([FromBody] RenameCategoryRequestDto req)
+        {
+            if (!DashboardAuth.CanEditDashboard(HttpContext, _data.Config.Server))
+                return StatusCode(403);
+
+            if (req == null || string.IsNullOrWhiteSpace(req.OldCategory))
+                return BadRequest("Old category is required");
+
+            bool ok = _store.RenameCategory(req.OldCategory, req.NewCategory ?? "");
             return Ok(new { success = ok });
         }
 

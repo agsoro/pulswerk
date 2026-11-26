@@ -36,44 +36,389 @@ export function initDashboards(initial, editMode) {
         confirmAddWidget(); });
 }
 // ── LIST MODE ────────────────────────────────────────────────────────────
+let cachedDashList = [];
+let isOrganizeMode = false;
+let draggedDashId = null;
+function escAttr(str) {
+    return (str || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+function normalizeCategory(cat) {
+    return (cat || '').trim();
+}
+function getOrderedCategories(list) {
+    const cats = [];
+    for (const d of list) {
+        const c = normalizeCategory(d.category);
+        if (c && !cats.includes(c))
+            cats.push(c);
+    }
+    return cats;
+}
+function populateCategoryDatalist(list) {
+    const dl = document.getElementById('dashCategoryOptions');
+    if (!dl)
+        return;
+    const cats = getOrderedCategories(list);
+    dl.innerHTML = cats.map(c => `<option value="${escAttr(c)}"></option>`).join('');
+}
+function updateOrganizeButton() {
+    const btn = document.getElementById('btnOrganizeDash');
+    const lbl = document.getElementById('btnOrganizeDashLabel');
+    if (!btn || !lbl)
+        return;
+    btn.classList.toggle('border-sky-400', isOrganizeMode);
+    btn.classList.toggle('text-sky-400', isOrganizeMode);
+    btn.classList.toggle('bg-sky-400/10', isOrganizeMode);
+    lbl.textContent = isOrganizeMode ? 'Done' : 'Organize';
+}
+export function toggleOrganizeMode() {
+    if (!window.pwCanEditDashboard)
+        return;
+    isOrganizeMode = !isOrganizeMode;
+    updateOrganizeButton();
+    renderDashList();
+}
+async function persistCurrentOrder(categoryOrder) {
+    const cats = categoryOrder ?? getOrderedCategories(cachedDashList);
+    const items = [];
+    // Group dashboards in their current order per category and assign sequential sortOrder
+    const groups = new Map();
+    for (const c of cats)
+        groups.set(c, []);
+    groups.set('', []);
+    for (const d of cachedDashList) {
+        const key = normalizeCategory(d.category);
+        if (!groups.has(key))
+            groups.set(key, []);
+        groups.get(key).push(d);
+    }
+    const orderedList = [];
+    for (const [catKey, dashes] of groups.entries()) {
+        dashes.forEach((d, idx) => {
+            d.category = catKey || null;
+            d.sortOrder = idx;
+            orderedList.push(d);
+            items.push({ id: d.id, category: catKey || null, sortOrder: idx });
+        });
+    }
+    cachedDashList = orderedList;
+    populateCategoryDatalist(cachedDashList);
+    renderDashList();
+    try {
+        await DashboardService.reorderDashboards(items, cats);
+    }
+    catch (err) {
+        console.error('Failed to persist dashboard order:', err);
+        if (typeof window.pwToast === 'function')
+            window.pwToast('Failed to save dashboard order.', 'error');
+    }
+}
+export async function moveDashInCategory(id, delta) {
+    const target = cachedDashList.find(d => d.id === id);
+    if (!target)
+        return;
+    const catKey = normalizeCategory(target.category);
+    const sameCat = cachedDashList.filter(d => normalizeCategory(d.category) === catKey);
+    const idx = sameCat.findIndex(d => d.id === id);
+    const newIdx = idx + delta;
+    if (newIdx < 0 || newIdx >= sameCat.length)
+        return;
+    const [moved] = sameCat.splice(idx, 1);
+    sameCat.splice(newIdx, 0, moved);
+    // Rebuild cachedDashList preserving category order
+    const cats = getOrderedCategories(cachedDashList);
+    const rebuilt = [];
+    for (const c of cats) {
+        rebuilt.push(...(c === catKey ? sameCat : cachedDashList.filter(d => normalizeCategory(d.category) === c)));
+    }
+    if (catKey === '') {
+        rebuilt.push(...sameCat);
+    }
+    else {
+        rebuilt.push(...cachedDashList.filter(d => normalizeCategory(d.category) === ''));
+    }
+    cachedDashList = rebuilt;
+    await persistCurrentOrder(cats);
+}
+export async function setDashCategory(id, value) {
+    const target = cachedDashList.find(d => d.id === id);
+    if (!target)
+        return;
+    let newCat = value;
+    if (value === '__new__') {
+        const entered = window.prompt('Enter new category / subheader name:');
+        if (entered === null) {
+            renderDashList(); // reset select back to previous value
+            return;
+        }
+        newCat = entered.trim();
+        if (!newCat) {
+            renderDashList();
+            return;
+        }
+    }
+    const cats = getOrderedCategories(cachedDashList);
+    target.category = newCat || null;
+    if (newCat && !cats.includes(newCat)) {
+        cats.push(newCat);
+    }
+    await persistCurrentOrder(cats);
+}
+export async function moveCategory(category, delta) {
+    const cats = getOrderedCategories(cachedDashList);
+    const idx = cats.indexOf(category);
+    const newIdx = idx + delta;
+    if (idx < 0 || newIdx < 0 || newIdx >= cats.length)
+        return;
+    const [moved] = cats.splice(idx, 1);
+    cats.splice(newIdx, 0, moved);
+    await persistCurrentOrder(cats);
+}
+export async function renameCategoryPrompt(oldCategory) {
+    const entered = window.prompt('Rename category / subheader:', oldCategory);
+    if (entered === null)
+        return;
+    const newCategory = entered.trim();
+    if (newCategory === oldCategory)
+        return;
+    try {
+        await DashboardService.renameCategory(oldCategory, newCategory);
+        await loadList();
+    }
+    catch (err) {
+        console.error('Failed to rename category:', err);
+        if (typeof window.pwToast === 'function')
+            window.pwToast('Failed to rename category.', 'error');
+    }
+}
+function renderDashCard(d, idxInCat, totalInCat, allCategories, favs) {
+    const wc = d.widgets?.length || 0;
+    const ago = timeAgo(d.updatedAt || '');
+    const isFav = favs.includes(d.id);
+    const canEdit = !!window.pwCanEditDashboard;
+    const catKey = normalizeCategory(d.category);
+    const clickAttr = isOrganizeMode ? '' : `onclick="location.href='/plswk/dashboards/${d.id}/${slugify(d.name)}'"`;
+    const dragAttrs = canEdit ? `draggable="true" data-dash-id="${escAttr(d.id)}" data-category="${escAttr(catKey)}"` : `data-dash-id="${escAttr(d.id)}" data-category="${escAttr(catKey)}"`;
+    let organizeBar = '';
+    if (isOrganizeMode && canEdit) {
+        const catOptions = [
+            `<option value="" ${!catKey ? 'selected' : ''}>(No category)</option>`,
+            ...allCategories.map(c => `<option value="${escAttr(c)}" ${catKey === c ? 'selected' : ''}>${window.esc(c)}</option>`),
+            `<option value="__new__">+ New category...</option>`
+        ].join('');
+        organizeBar = `<div class="dash-organize-bar" onclick="event.stopPropagation()">
+            <div class="flex items-center gap-1">
+                <i class="fas fa-grip-vertical text-slate-500 mr-1 text-xs" title="Drag to reorder"></i>
+                <button class="btn-ghost btn-sm !px-2 !py-1" onclick="moveDashInCategory('${d.id}', -1)" ${idxInCat === 0 ? 'disabled style="opacity:0.35;pointer-events:none"' : ''} title="Move earlier"><i class="fas fa-arrow-left text-[0.65rem]"></i></button>
+                <button class="btn-ghost btn-sm !px-2 !py-1" onclick="moveDashInCategory('${d.id}', 1)" ${idxInCat >= totalInCat - 1 ? 'disabled style="opacity:0.35;pointer-events:none"' : ''} title="Move later"><i class="fas fa-arrow-right text-[0.65rem]"></i></button>
+            </div>
+            <select class="dash-organize-select" onchange="setDashCategory('${d.id}', this.value)" title="Assign category">
+                ${catOptions}
+            </select>
+        </div>`;
+    }
+    return `<div class="dash-card ${isOrganizeMode ? 'organize-mode' : ''}" ${dragAttrs} ${clickAttr}>
+        <div style="display:flex;align-items:center;gap:0.6rem;margin-bottom:0.75rem">
+            <div style="width:36px;height:36px;border-radius:10px;background:rgba(56,189,248,0.1);display:flex;align-items:center;justify-content:center;flex-shrink:0">
+                <i class="fas fa-th-large" style="color:#38bdf8;font-size:1rem"></i>
+            </div>
+            <div style="flex:1;min-width:0"><div class="dash-card-title">${window.esc(d.name)}</div></div>
+            <button class="btn-icon ${isFav ? 'active' : ''}" onclick="event.stopPropagation(); toggleFavoriteDash('${d.id}')" title="Favorite" style="display:${window.pwCanEditFavorites ? 'flex' : 'none'}">
+                <i class="${isFav ? 'fas' : 'far'} fa-star" style="color:${isFav ? '#fbbf24' : 'inherit'}"></i>
+            </button>
+        </div>
+        <div class="dash-card-desc">${window.esc(d.description || 'No description')}</div>
+        <div class="dash-card-meta">
+            <span><i class="fas fa-puzzle-piece" style="margin-right:0.3rem"></i>${wc} widget${wc !== 1 ? 's' : ''} · ${ago}</span>
+            <div class="dash-card-actions" onclick="event.stopPropagation()" style="display:${canEdit ? 'flex' : 'none'}">
+                <button class="btn-ghost btn-sm" onclick="location.href='/plswk/dashboards/${d.id}/${slugify(d.name)}?edit=true'"><i class="fas fa-pen"></i></button>
+                <button class="btn-ghost btn-sm btn-danger" onclick="deleteDash('${d.id}')"><i class="fas fa-trash"></i></button>
+            </div>
+        </div>
+        ${organizeBar}
+    </div>`;
+}
+function bindDashDragAndDrop(container) {
+    if (!window.pwCanEditDashboard)
+        return;
+    const clearDropIndicators = () => {
+        container.querySelectorAll('.drag-over-before, .drag-over-after, .drag-over-grid').forEach(el => {
+            el.classList.remove('drag-over-before', 'drag-over-after', 'drag-over-grid');
+        });
+    };
+    const moveDraggedCard = async (sourceId, targetCategory, targetId, insertAfter = false) => {
+        if (sourceId === targetId)
+            return;
+        const cats = getOrderedCategories(cachedDashList);
+        const sourceIdx = cachedDashList.findIndex(d => d.id === sourceId);
+        if (sourceIdx < 0)
+            return;
+        const [moved] = cachedDashList.splice(sourceIdx, 1);
+        moved.category = targetCategory || null;
+        if (targetCategory && !cats.includes(targetCategory)) {
+            cats.push(targetCategory);
+        }
+        if (targetId) {
+            const targetIdx = cachedDashList.findIndex(d => d.id === targetId);
+            if (targetIdx >= 0) {
+                cachedDashList.splice(insertAfter ? targetIdx + 1 : targetIdx, 0, moved);
+            }
+            else {
+                cachedDashList.push(moved);
+            }
+        }
+        else {
+            cachedDashList.push(moved);
+        }
+        await persistCurrentOrder(cats);
+    };
+    container.querySelectorAll('.dash-card[draggable="true"]').forEach(card => {
+        card.addEventListener('dragstart', (e) => {
+            const targetEl = e.target;
+            if (targetEl && (targetEl.tagName === 'SELECT' || targetEl.tagName === 'INPUT' || targetEl.tagName === 'BUTTON')) {
+                e.preventDefault();
+                return;
+            }
+            draggedDashId = card.dataset.dashId || null;
+            if (!draggedDashId)
+                return;
+            card.classList.add('dragging');
+            if (e.dataTransfer) {
+                e.dataTransfer.effectAllowed = 'move';
+                e.dataTransfer.setData('text/plain', draggedDashId);
+            }
+        });
+        card.addEventListener('dragend', () => {
+            draggedDashId = null;
+            card.classList.remove('dragging');
+            clearDropIndicators();
+        });
+        card.addEventListener('dragover', (e) => {
+            if (!draggedDashId || draggedDashId === card.dataset.dashId)
+                return;
+            e.preventDefault();
+            if (e.dataTransfer)
+                e.dataTransfer.dropEffect = 'move';
+            clearDropIndicators();
+            const rect = card.getBoundingClientRect();
+            const after = e.clientX > rect.left + rect.width / 2;
+            card.classList.add(after ? 'drag-over-after' : 'drag-over-before');
+        });
+        card.addEventListener('drop', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const sourceId = draggedDashId || e.dataTransfer?.getData('text/plain');
+            const targetId = card.dataset.dashId;
+            const targetCategory = card.dataset.category || '';
+            const after = card.classList.contains('drag-over-after');
+            clearDropIndicators();
+            if (sourceId && targetId && sourceId !== targetId) {
+                moveDraggedCard(sourceId, targetCategory, targetId, after);
+            }
+        });
+    });
+    container.querySelectorAll('.dash-category-grid').forEach(grid => {
+        grid.addEventListener('dragover', (e) => {
+            if (!draggedDashId)
+                return;
+            e.preventDefault();
+            if (e.dataTransfer)
+                e.dataTransfer.dropEffect = 'move';
+            if (e.target === grid) {
+                clearDropIndicators();
+                grid.classList.add('drag-over-grid');
+            }
+        });
+        grid.addEventListener('dragleave', (e) => {
+            if (e.target === grid)
+                grid.classList.remove('drag-over-grid');
+        });
+        grid.addEventListener('drop', (e) => {
+            e.preventDefault();
+            const sourceId = draggedDashId || e.dataTransfer?.getData('text/plain');
+            const targetCategory = grid.dataset.category || '';
+            clearDropIndicators();
+            if (sourceId) {
+                moveDraggedCard(sourceId, targetCategory);
+            }
+        });
+    });
+}
+function renderDashList() {
+    const g = document.getElementById('dashGrid'), e = document.getElementById('emptyDashboards');
+    if (!cachedDashList || cachedDashList.length === 0) {
+        g.style.display = 'none';
+        e.style.display = 'flex';
+        return;
+    }
+    g.style.display = '';
+    e.style.display = 'none';
+    const favs = window.pw_fav.get('pw_fav_dashboards');
+    const canEdit = !!window.pwCanEditDashboard;
+    const allCategories = getOrderedCategories(cachedDashList);
+    const hasCategories = allCategories.length > 0;
+    if (!hasCategories && !isOrganizeMode) {
+        g.className = 'grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-5';
+        g.innerHTML = cachedDashList
+            .map((d, idx) => renderDashCard(d, idx, cachedDashList.length, allCategories, favs))
+            .join('');
+        bindDashDragAndDrop(g);
+        return;
+    }
+    g.className = 'flex flex-col gap-7';
+    const sections = [];
+    for (const cat of allCategories) {
+        sections.push({
+            key: cat,
+            label: cat,
+            isNamed: true,
+            items: cachedDashList.filter(d => normalizeCategory(d.category) === cat)
+        });
+    }
+    const uncategorized = cachedDashList.filter(d => !normalizeCategory(d.category));
+    if (uncategorized.length > 0) {
+        sections.push({
+            key: '',
+            label: hasCategories ? 'Other' : 'Dashboards',
+            isNamed: false,
+            items: uncategorized
+        });
+    }
+    g.innerHTML = sections.map((sec) => {
+        const catIdx = sec.isNamed ? allCategories.indexOf(sec.key) : -1;
+        const headerControls = (isOrganizeMode && canEdit && sec.isNamed)
+            ? `<div class="flex items-center gap-1">
+                <button class="btn-ghost btn-sm !px-2 !py-1" onclick="moveCategory('${escAttr(sec.key).replace(/'/g, "\\'")}', -1)" ${catIdx <= 0 ? 'disabled style="opacity:0.35;pointer-events:none"' : ''} title="Move section up"><i class="fas fa-chevron-up text-[0.65rem]"></i></button>
+                <button class="btn-ghost btn-sm !px-2 !py-1" onclick="moveCategory('${escAttr(sec.key).replace(/'/g, "\\'")}', 1)" ${catIdx >= allCategories.length - 1 ? 'disabled style="opacity:0.35;pointer-events:none"' : ''} title="Move section down"><i class="fas fa-chevron-down text-[0.65rem]"></i></button>
+                <button class="btn-ghost btn-sm !px-2 !py-1" onclick="renameCategoryPrompt('${escAttr(sec.key).replace(/'/g, "\\'")}')" title="Rename section"><i class="fas fa-pen text-[0.65rem]"></i></button>
+            </div>`
+            : '';
+        const cardsHtml = sec.items
+            .map((d, idx) => renderDashCard(d, idx, sec.items.length, allCategories, favs))
+            .join('');
+        return `<section class="dash-category-section" data-category-section="${escAttr(sec.key)}">
+            <div class="dash-category-header">
+                <h3 class="dash-category-title">${window.esc(sec.label)}</h3>
+                ${headerControls}
+            </div>
+            <div class="dash-category-grid" data-category="${escAttr(sec.key)}">
+                ${cardsHtml}
+            </div>
+        </section>`;
+    }).join('');
+    bindDashDragAndDrop(g);
+}
 export async function loadList() {
     const pageHeader = document.getElementById('pageHeader');
     if (pageHeader)
         pageHeader.style.display = '';
     document.getElementById('dashMode').style.display = 'none';
     document.getElementById('listMode').style.display = '';
+    updateOrganizeButton();
     const list = await DashboardService.fetchDashboardList();
-    const g = document.getElementById('dashGrid'), e = document.getElementById('emptyDashboards');
-    if (!list || list.length === 0) {
-        g.style.display = 'none';
-        e.style.display = 'flex';
-        return;
-    }
-    const favs = window.pw_fav.get('pw_fav_dashboards');
-    g.innerHTML = list.map((d) => {
-        const wc = d.widgets?.length || 0;
-        const ago = timeAgo(d.updatedAt);
-        const isFav = favs.includes(d.id);
-        return `<div class="dash-card" onclick="location.href='/plswk/dashboards/${d.id}/${slugify(d.name)}'">
-            <div style="display:flex;align-items:center;gap:0.6rem;margin-bottom:0.75rem">
-                <div style="width:36px;height:36px;border-radius:10px;background:rgba(56,189,248,0.1);display:flex;align-items:center;justify-content:center;flex-shrink:0">
-                    <i class="fas fa-th-large" style="color:#38bdf8;font-size:1rem"></i>
-                </div>
-                <div style="flex:1;min-width:0"><div class="dash-card-title">${window.esc(d.name)}</div></div>
-                <button class="btn-icon ${isFav ? 'active' : ''}" onclick="event.stopPropagation(); toggleFavoriteDash('${d.id}')" title="Favorite" style="display:${window.pwCanEditFavorites ? 'flex' : 'none'}">
-                    <i class="${isFav ? 'fas' : 'far'} fa-star" style="color:${isFav ? '#fbbf24' : 'inherit'}"></i>
-                </button>
-            </div>
-            <div class="dash-card-desc">${window.esc(d.description || 'No description')}</div>
-            <div class="dash-card-meta">
-                <span><i class="fas fa-puzzle-piece" style="margin-right:0.3rem"></i>${wc} widget${wc !== 1 ? 's' : ''} · ${ago}</span>
-                <div class="dash-card-actions" onclick="event.stopPropagation()" style="display:${window.pwCanEditDashboard ? 'flex' : 'none'}">
-                    <button class="btn-ghost btn-sm" onclick="location.href='/plswk/dashboards/${d.id}/${slugify(d.name)}?edit=true'"><i class="fas fa-pen"></i></button>
-                    <button class="btn-ghost btn-sm btn-danger" onclick="deleteDash('${d.id}')"><i class="fas fa-trash"></i></button>
-                </div>
-            </div>
-        </div>`;
-    }).join('');
+    cachedDashList = list || [];
+    populateCategoryDatalist(cachedDashList);
+    renderDashList();
 }
 export function toggleFavoriteDash(id) {
     let favs = window.pw_fav.get('pw_fav_dashboards');
@@ -84,7 +429,7 @@ export function toggleFavoriteDash(id) {
     window.pw_fav.set('pw_fav_dashboards', favs);
     // Refresh UI
     if (document.getElementById('listMode').style.display !== 'none')
-        loadList();
+        renderDashList();
     else {
         const btn = document.getElementById('btnFavDash');
         if (btn) {
@@ -95,13 +440,20 @@ export function toggleFavoriteDash(id) {
         }
     }
 }
-export function createDashboard() { document.getElementById('createModal').style.display = 'flex'; document.getElementById('newDashName').focus(); }
+export function createDashboard() {
+    const catInput = document.getElementById('newDashCategory');
+    if (catInput)
+        catInput.value = '';
+    document.getElementById('createModal').style.display = 'flex';
+    document.getElementById('newDashName').focus();
+}
 export async function confirmCreate() {
     const name = document.getElementById('newDashName').value.trim();
     if (!name)
         return;
     const desc = document.getElementById('newDashDesc').value;
-    const d = await DashboardService.createDashboard(name, desc);
+    const category = document.getElementById('newDashCategory')?.value.trim() || '';
+    const d = await DashboardService.createDashboard(name, desc, category);
     location.href = `/plswk/dashboards/${d.id}/${slugify(d.name)}?edit=true`;
 }
 export async function deleteDash(id) {
@@ -125,6 +477,12 @@ export async function showDashboard() {
     const descInput = document.getElementById('dashDesc');
     if (descInput)
         descInput.value = DashboardStore.dashboard.description || '';
+    const catView = document.getElementById('dashCategoryView');
+    const catVal = normalizeCategory(DashboardStore.dashboard.category);
+    if (catView) {
+        catView.textContent = catVal;
+        catView.style.display = catVal ? '' : 'none';
+    }
     const sep = document.getElementById('dashBreadcrumbSep');
     if (sep)
         sep.style.display = '';
@@ -372,6 +730,7 @@ export function updateHistoryLiveValue(key, value) {
 // Keep exporting globally for older scripts and Razor pages until they are converted to ES Modules
 Object.assign(window, {
     initDashboards, loadList, toggleFavoriteDash, createDashboard, confirmCreate, deleteDash,
+    toggleOrganizeMode, moveDashInCategory, setDashCategory, moveCategory, renameCategoryPrompt,
     showDashboard, initGrid, enterEditMode, cancelEdit, saveDashboard, startPolling, refreshAllWidgets,
     keyName, hexToRgba, timeAgo, slugify, updateHistoryLiveValue, api, token, COLORS, DashboardStore, DashboardService
 });

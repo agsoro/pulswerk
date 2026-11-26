@@ -97,11 +97,16 @@ export function DashboardsPage({ dashboardId, slug }: DashboardsPageProps) {
         <div class="w-full page-enter">
             {/* ═══════════════════ LIST MODE ═══════════════════ */}
             <div id="listMode" style={{ display: dashboardId ? 'none' : '' }} data-testid="dash-list-mode">
-                <div class="flex justify-between items-center mb-6">
+                <div class="flex justify-between items-center gap-3 mb-6">
                     <p class="text-slate-400 text-sm">Create and manage custom data dashboards.</p>
-                    <button class="btn-primary auth-edit-dash-only" onClick={() => (window as any).createDashboard()} data-testid="dash-create-btn">
-                        <i class="fas fa-plus"></i> New Dashboard
-                    </button>
+                    <div class="flex items-center gap-2">
+                        <button id="btnOrganizeDash" class="btn-ghost auth-edit-dash-only" onClick={() => (window as any).toggleOrganizeMode()} data-testid="dash-organize-btn" title="Organize categories and dashboard order">
+                            <i class="fas fa-sliders-h"></i> <span id="btnOrganizeDashLabel">Organize</span>
+                        </button>
+                        <button class="btn-primary auth-edit-dash-only" onClick={() => (window as any).createDashboard()} data-testid="dash-create-btn">
+                            <i class="fas fa-plus"></i> New Dashboard
+                        </button>
+                    </div>
                 </div>
                 <div id="dashGrid" class="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-5" data-testid="dash-grid"></div>
                 <div id="emptyDashboards" class="hidden flex-col items-center justify-center gap-4 text-center text-slate-400 p-16 glass rounded-2xl">
@@ -119,9 +124,10 @@ export function DashboardsPage({ dashboardId, slug }: DashboardsPageProps) {
                     <a href="/plswk/dashboards" class="text-white no-underline text-xl font-bold tracking-tight transition-colors duration-200 hover:text-sky-400" data-i18n="nav_dashboards">Dashboards</a>
                     <i class="fas fa-chevron-right text-[0.55rem] text-slate-600 animate-fade-in" id="dashBreadcrumbSep" style={{ display: 'none' }}></i>
                     <div class="flex flex-col flex-1 min-w-0 gap-0.5">
-                        <div class="flex items-center">
+                        <div class="flex items-center gap-2">
                             <input type="text" class="bg-transparent border-0 text-white text-lg font-bold outline-none w-full" id="dashTitle" style={{ display: 'none' }} placeholder="Dashboard name" />
                             <span class="text-lg font-bold text-ellipsis overflow-hidden whitespace-nowrap" id="dashTitleView"></span>
+                            <span class="text-[0.68rem] font-semibold px-2 py-0.5 rounded-full bg-sky-400/10 text-sky-400 border border-sky-400/20 whitespace-nowrap" id="dashCategoryView" style={{ display: 'none' }}></span>
                         </div>
                         <div class="flex items-center">
                             <input type="text" class="bg-transparent border-0 text-slate-400 text-xs outline-none w-full" id="dashDesc" style={{ display: 'none' }} placeholder="Dashboard description (optional)" />
@@ -173,9 +179,14 @@ export function DashboardsPage({ dashboardId, slug }: DashboardsPageProps) {
                         <label class="block text-[0.72rem] font-semibold text-slate-400 uppercase tracking-wide mb-1.5">Description (optional)</label>
                         <input class="form-input" id="newDashDesc" placeholder="Main building monitoring" />
                     </div>
+                    <div class="mb-5">
+                        <label class="block text-[0.72rem] font-semibold text-slate-400 uppercase tracking-wide mb-1.5">Category / Subheader (optional)</label>
+                        <input class="form-input" id="newDashCategory" list="dashCategoryOptions" placeholder="e.g. Energy, HVAC" />
+                    </div>
                     <button class="btn-primary w-full shadow-lg" onClick={() => (window as any).confirmCreate()}><i class="fas fa-plus"></i> Create</button>
                 </div>
             </div>
+            <datalist id="dashCategoryOptions"></datalist>
 
             {/* ═══════════════════ ADD WIDGET MODAL ═══════════════════ */}
             <div class="fixed inset-0 bg-slate-900/90 backdrop-blur-xl hidden items-center justify-center z-[1000] p-8" id="addWidgetModal" data-testid="add-widget-modal">

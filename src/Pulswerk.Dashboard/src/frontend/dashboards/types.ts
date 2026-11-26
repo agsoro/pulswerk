@@ -25,6 +25,8 @@ export interface IDashboard {
     id: string;
     name: string;
     description?: string;
+    category?: string | null;
+    sortOrder?: number;
     widgets?: IWidget[];
     timewindow?: {
         mode: string;

@@ -126,6 +126,26 @@ namespace Pulswerk.Core
     {
         [JsonPropertyName("name")] public string Name { get; set; } = "";
         [JsonPropertyName("description")] public string? Description { get; set; }
+        [JsonPropertyName("category")] public string? Category { get; set; }
+    }
+
+    public class DashboardOrderItemDto
+    {
+        [JsonPropertyName("id")] public string Id { get; set; } = "";
+        [JsonPropertyName("category")] public string? Category { get; set; }
+        [JsonPropertyName("sortOrder")] public int SortOrder { get; set; }
+    }
+
+    public class ReorderDashboardsRequestDto
+    {
+        [JsonPropertyName("items")] public List<DashboardOrderItemDto> Items { get; set; } = new();
+        [JsonPropertyName("categoryOrder")] public List<string>? CategoryOrder { get; set; }
+    }
+
+    public class RenameCategoryRequestDto
+    {
+        [JsonPropertyName("oldCategory")] public string OldCategory { get; set; } = "";
+        [JsonPropertyName("newCategory")] public string NewCategory { get; set; } = "";
     }
 
     public class DeleteDashboardRequestDto

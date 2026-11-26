@@ -59,16 +59,42 @@ export class DashboardService {
             body: JSON.stringify(dashboard)
         });
     }
-    static async createDashboard(name, description) {
+    static async createDashboard(name, description, category) {
         const response = await fetch('/plswk/api/dashboards', {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
                 'RequestVerificationToken': getCsrfToken()
             },
-            body: JSON.stringify({ name, description })
+            body: JSON.stringify({ name, description, category: category?.trim() || null })
         });
         return response.json();
+    }
+    static async reorderDashboards(items, categoryOrder) {
+        const response = await fetch('/plswk/api/dashboards/reorder', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'RequestVerificationToken': getCsrfToken()
+            },
+            body: JSON.stringify({ items, categoryOrder })
+        });
+        if (!response.ok) {
+            throw new Error(`Reorder failed: ${response.status} ${response.statusText}`);
+        }
+    }
+    static async renameCategory(oldCategory, newCategory) {
+        const response = await fetch('/plswk/api/dashboards/rename-category', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'RequestVerificationToken': getCsrfToken()
+            },
+            body: JSON.stringify({ oldCategory, newCategory })
+        });
+        if (!response.ok) {
+            throw new Error(`Rename category failed: ${response.status} ${response.statusText}`);
+        }
     }
     static async deleteDashboard(id) {
         await fetch('/plswk/api/dashboards/delete', {
