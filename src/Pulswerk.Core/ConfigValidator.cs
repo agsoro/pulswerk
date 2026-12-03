@@ -223,12 +223,77 @@ namespace Pulswerk.Core
                 errors.Add("Polling interval must be at least 1 second.");
 
             ValidateControls(cfg, errors);
+            ValidateMobilithek(cfg, errors);
 
             if (errors.Any())
             {
                 var msg = "Configuration validation failed:\n" + string.Join("\n", errors.Select(e => $"  • {e}"));
                 throw new Exception(msg);
             }
+        }
+
+        /// <summary>
+        /// Validates the optional Mobilithek/AFIR reporting block. The block is
+        /// inert when absent or disabled; once enabled it must be complete
+        /// enough to actually send (publication ids, certificate, sane
+        /// intervals and alert thresholds — FA-1, FA-6, FA-8.1).
+        /// </summary>
+        private static void ValidateMobilithek(AppConfig cfg, List<string> errors)
+        {
+            var mob = cfg.Mobilithek;
+            if (mob == null || !mob.Enabled) return;
+
+            if (string.IsNullOrWhiteSpace(mob.BaseUrl)
+                || !Uri.TryCreate(mob.BaseUrl, UriKind.Absolute, out var baseUri)
+                || (baseUri.Scheme != Uri.UriSchemeHttps && baseUri.Scheme != Uri.UriSchemeHttp))
+                errors.Add($"Mobilithek: 'baseUrl' must be a valid http(s) URL, got '{mob.BaseUrl}'.");
+
+            if (string.IsNullOrWhiteSpace(mob.StaticPublicationId))
+                errors.Add("Mobilithek: 'staticPublicationId' is required when the module is enabled.");
+            if (string.IsNullOrWhiteSpace(mob.DynamicPublicationId))
+                errors.Add("Mobilithek: 'dynamicPublicationId' is required when the module is enabled.");
+
+            var syntax = mob.Syntax?.Trim().ToLowerInvariant();
+            if (syntax != "json" && syntax != "xml")
+                errors.Add($"Mobilithek: 'syntax' must be 'json' or 'xml', got '{mob.Syntax}'.");
+
+            if (mob.TimeoutSeconds < 1)
+                errors.Add("Mobilithek: 'timeoutSeconds' must be at least 1.");
+
+            var retry = mob.Retry ?? new MobilithekRetryConfig();
+            if (retry.MaxAttempts < 1)
+                errors.Add("Mobilithek: 'retry.maxAttempts' must be at least 1.");
+            if (retry.BaseDelaySeconds <= 0)
+                errors.Add("Mobilithek: 'retry.baseDelaySeconds' must be greater than 0.");
+            if (retry.MaxDelaySeconds < retry.BaseDelaySeconds)
+                errors.Add("Mobilithek: 'retry.maxDelaySeconds' must be >= 'retry.baseDelaySeconds'.");
+
+            var cert = mob.Certificate;
+            if (cert == null || string.IsNullOrWhiteSpace(cert.Path))
+                errors.Add("Mobilithek: 'certificate.path' (PKCS#12/PEM client certificate) is required when the module is enabled.");
+            else if (!string.IsNullOrWhiteSpace(cert.PasswordEnvVar) && cert.PasswordEnvVar.Any(char.IsWhiteSpace))
+                errors.Add("Mobilithek: 'certificate.passwordEnvVar' must be the NAME of an environment variable, not a password (FA-6.2).");
+
+            var schedule = mob.Schedule ?? new MobilithekScheduleConfig();
+            if (schedule.StaticDeadlineHours <= 0)
+                errors.Add("Mobilithek: 'schedule.staticDeadlineHours' must be greater than 0.");
+            if (schedule.DynamicFullPackageIntervalHours <= 0)
+                errors.Add("Mobilithek: 'schedule.dynamicFullPackageIntervalHours' must be greater than 0.");
+            if (schedule.DynamicMaxLatencySeconds < 1)
+                errors.Add("Mobilithek: 'schedule.dynamicMaxLatencySeconds' must be at least 1.");
+
+            var alerting = mob.Alerting ?? new MobilithekAlertingConfig();
+            if (alerting.StaleDynamicHours <= schedule.DynamicFullPackageIntervalHours)
+                errors.Add($"Mobilithek: 'alerting.staleDynamicHours' ({alerting.StaleDynamicHours}) must be ABOVE the dynamic send interval ({schedule.DynamicFullPackageIntervalHours}h) — FA-8.1.");
+
+            var reporting = mob.Reporting ?? new MobilithekReportingConfig();
+            if (string.IsNullOrWhiteSpace(reporting.OperatorId))
+                errors.Add("Mobilithek: 'reporting.operatorId' must not be empty.");
+            if (reporting.ArchiveRetentionDays < 1)
+                errors.Add("Mobilithek: 'reporting.archiveRetentionDays' must be at least 1.");
+            var marker = reporting.DynamicPackageMarker?.Trim().ToLowerInvariant();
+            if (marker != "snapshot" && marker != "delta")
+                errors.Add($"Mobilithek: 'reporting.dynamicPackageMarker' must be 'snapshot' or 'delta', got '{reporting.DynamicPackageMarker}' (open point O8).");
         }
 
         private static void ValidateControls(AppConfig cfg, List<string> errors)

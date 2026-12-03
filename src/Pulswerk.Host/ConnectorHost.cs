@@ -248,7 +248,8 @@ namespace Pulswerk.Host
                 overrideCfg.Modules ?? baseCfg.Modules,
                 overrideCfg.Latitude ?? baseCfg.Latitude,
                 overrideCfg.Longitude ?? baseCfg.Longitude,
-                overrideCfg.Controls ?? baseCfg.Controls
+                overrideCfg.Controls ?? baseCfg.Controls,
+                overrideCfg.Mobilithek ?? baseCfg.Mobilithek
             );
         }
 

@@ -14,8 +14,175 @@ namespace Pulswerk.Core
         [property: JsonPropertyName("modules")] ModulesConfig? Modules = null,
         [property: JsonPropertyName("latitude")] double? Latitude = null,
         [property: JsonPropertyName("longitude")] double? Longitude = null,
-        [property: JsonPropertyName("controls")] List<ControlRuleConfig>? Controls = null
+        [property: JsonPropertyName("controls")] List<ControlRuleConfig>? Controls = null,
+        [property: JsonPropertyName("mobilithek")] MobilithekConfig? Mobilithek = null
     );
+
+    // ── Mobilithek / AFIR reporting ──────────────────────────────────────────
+    //
+    //  Configuration for the AFIR charging-point reporting client
+    //  (src/Pulswerk.Afir). The module is disabled by default: nothing is
+    //  sent anywhere unless "enabled" is explicitly set to true together
+    //  with publication IDs and a client certificate.
+
+    /// <summary>
+    /// Root configuration block for reporting charging-station data
+    /// (statische + dynamische Daten) to the German Mobilithek NAP per AFIR.
+    /// </summary>
+    public record MobilithekConfig(
+        /// <summary>Master switch. The reporting module is completely inert when false (default).</summary>
+        [property: JsonPropertyName("enabled")] bool Enabled = false,
+
+        /// <summary>Base URL of the publication endpoint. Defaults to the production broker.</summary>
+        [property: JsonPropertyName("baseUrl")] string BaseUrl = "https://mobilithek.info:8443/mobilithek/api/v1.0/publication",
+
+        /// <summary>Publication id of the static (snapshot) data offering. Required when enabled.</summary>
+        [property: JsonPropertyName("staticPublicationId")] string? StaticPublicationId = null,
+
+        /// <summary>Publication id of the dynamic (full-package) data offering. Required when enabled.</summary>
+        [property: JsonPropertyName("dynamicPublicationId")] string? DynamicPublicationId = null,
+
+        /// <summary>
+        /// Wire syntax of the DATEX II payload at the offering: "json" or "xml".
+        /// Format DATEX II v3 is fixed; the syntax per offering is still an open
+        /// point (O1) and therefore configurable. The Content-Type header follows
+        /// this value (FA-4.4).
+        /// </summary>
+        [property: JsonPropertyName("syntax")] string Syntax = "json",
+
+        /// <summary>Optional explicit Content-Type override; when set it wins over the syntax-derived value.</summary>
+        [property: JsonPropertyName("contentType")] string? ContentType = null,
+
+        /// <summary>HTTP timeout per send attempt, in seconds.</summary>
+        [property: JsonPropertyName("timeoutSeconds")] int TimeoutSeconds = 30,
+
+        /// <summary>Retry policy for network errors and 5xx answers (FA-5.1).</summary>
+        [property: JsonPropertyName("retry")] MobilithekRetryConfig? Retry = null,
+
+        /// <summary>Client certificate used for mutual TLS (FA-6.1/6.2).</summary>
+        [property: JsonPropertyName("certificate")] MobilithekCertificateConfig? Certificate = null,
+
+        /// <summary>Send cadence per data type (FA-4.1/4.2, deviation D4).</summary>
+        [property: JsonPropertyName("schedule")] MobilithekScheduleConfig? Schedule = null,
+
+        /// <summary>Alerting thresholds (FA-8).</summary>
+        [property: JsonPropertyName("alerting")] MobilithekAlertingConfig? Alerting = null,
+
+        /// <summary>Validation, archival and message-shape settings (FA-2.4, FA-3, FA-7).</summary>
+        [property: JsonPropertyName("reporting")] MobilithekReportingConfig? Reporting = null
+    );
+
+    public record MobilithekRetryConfig(
+        /// <summary>Maximum send attempts per package (first attempt counts as 1).</summary>
+        [property: JsonPropertyName("maxAttempts")] int MaxAttempts = 5,
+
+        /// <summary>Base delay for exponential backoff, in seconds.</summary>
+        [property: JsonPropertyName("baseDelaySeconds")] double BaseDelaySeconds = 2.0,
+
+        /// <summary>Upper bound for any single backoff delay, in seconds.</summary>
+        [property: JsonPropertyName("maxDelaySeconds")] double MaxDelaySeconds = 3600
+    );
+
+    public record MobilithekCertificateConfig(
+        /// <summary>
+        /// Path to the client certificate file (PKCS#12 .p12/.pfx, or PEM with
+        /// combined key+cert). The certificate itself must live outside the
+        /// repository (FA-6.1); only the path is configured here.
+        /// </summary>
+        [property: JsonPropertyName("path")] string? Path = null,
+
+        /// <summary>
+        /// Name of an ENVIRONMENT VARIABLE holding the certificate password
+        /// (FA-6.2 — the password is never stored in configuration files or
+        /// logs). A null/blank password means "no password"; any other literal
+        /// value is rejected by the config validator.
+        /// </summary>
+        [property: JsonPropertyName("passwordEnvVar")] string? PasswordEnvVar = null
+    );
+
+    public record MobilithekScheduleConfig(
+        /// <summary>
+        /// Static data must reach the NAP within this many hours after a change
+        /// (D3, deadline; confirm against the original regulation text — O10).
+        /// </summary>
+        [property: JsonPropertyName("staticDeadlineHours")] double StaticDeadlineHours = 24,
+
+        /// <summary>
+        /// Interval for dynamic full packages (Version 1, conscious deviation
+        /// D4 — the ≤60 s target is knowingly missed until delta support lands).
+        /// </summary>
+        [property: JsonPropertyName("dynamicFullPackageIntervalHours")] double DynamicFullPackageIntervalHours = 6,
+
+        /// <summary>
+        /// Target latency for dynamic data (NF-3, 95th percentile). Not
+        /// achievable in Version 1; kept for measurement and the later
+        /// delta-mode switch-over.
+        /// </summary>
+        [property: JsonPropertyName("dynamicMaxLatencySeconds")] int DynamicMaxLatencySeconds = 60
+    );
+
+    public record MobilithekAlertingConfig(
+        /// <summary>
+        /// Alarm when the last successful dynamic send is older than this.
+        /// Must be ABOVE the send interval (FA-8.1, D4); the validator rejects
+        /// values at or below the configured dynamic interval.
+        /// </summary>
+        [property: JsonPropertyName("staleDynamicHours")] double StaleDynamicHours = 8
+    );
+
+    public record MobilithekReportingConfig(
+        /// <summary>
+        /// Profile version identifier embedded in the DATEX II messages
+        /// (NF-7). "01-00-00" per the Nationale Leitstelle (unverified — O6).
+        /// </summary>
+        [property: JsonPropertyName("profileVersion")] string ProfileVersion = "01-00-00",
+
+        /// <summary>
+        /// snapshot/delta marker in the MessageContainer. Version 1 sends
+        /// full packages only; "snapshot" is used for dynamic full packages
+        /// until the Leitstelle clarifies the value (O8).
+        /// </summary>
+        [property: JsonPropertyName("dynamicPackageMarker")] string DynamicPackageMarker = "snapshot",
+
+        /// <summary>
+        /// Days that sent messages and send logs are archived (FA-7.2,
+        /// retention period is an open decision — kept configurable).
+        /// </summary>
+        [property: JsonPropertyName("archiveRetentionDays")] int ArchiveRetentionDays = 90,
+
+        /// <summary>
+        /// When true, charge points with missing AFIR mandatory attributes are
+        /// dropped from the publication and reported as validation errors
+        /// (FA-2.4/AK-5). When false they are sent with a warning instead.
+        /// </summary>
+        [property: JsonPropertyName("strictValidation")] bool StrictValidation = true,
+
+        /// <summary>Directory (relative to the base directory) holding the outbox SQLite database.</summary>
+        [property: JsonPropertyName("dataDir")] string? DataDir = null,
+
+        /// <summary>
+        /// Operator/company id ("Herausgeber") embedded as the DATEX II publisher.
+        /// Placeholder value until the real registration id is known (A2).
+        /// </summary>
+        [property: JsonPropertyName("operatorId")] string OperatorId = "DE-PULSWERK-CPO"
+    );
+
+    /// <summary>Content type for a DATEX II v3 wire syntax (FA-4.4, open point O1).</summary>
+    public static class DatexContentTypes
+    {
+        /// <summary>DATEX II v3 XML syntax.</summary>
+        public const string Xml = "application/vnd-dateXII-Exchange-3.0.0-xml";
+
+        /// <summary>DATEX II v3 JSON syntax.</summary>
+        public const string Json = "application/vnd-dateXII-Exchange-3.0.0-json";
+
+        /// <summary>
+        /// Maps a syntax name ("xml"/"json", case-insensitive) to its content
+        /// type. Unknown values fall back to JSON (the Version 1 default).
+        /// </summary>
+        public static string ForSyntax(string? syntax) =>
+            string.Equals(syntax?.Trim(), "xml", StringComparison.OrdinalIgnoreCase) ? Xml : Json;
+    }
 
     public record ControlRuleConfig(
         [property: JsonPropertyName("id")] string Id,

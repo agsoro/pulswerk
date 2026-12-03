@@ -153,7 +153,8 @@ namespace Pulswerk.Dashboard
                 modules,
                 _config.Latitude,
                 _config.Longitude,
-                _config.Controls
+                _config.Controls,
+                _config.Mobilithek
             );
         }
 
