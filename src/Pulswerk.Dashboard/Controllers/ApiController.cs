@@ -597,9 +597,21 @@ namespace Pulswerk.Dashboard.Controllers
                 string saveJson = JsonSerializer.Serialize(newOverride, writeOpts);
                 System.IO.File.WriteAllText(overridePath, saveJson);
 
-                // Update the in-memory config immediately so sidebar gating and
-                // /api/user/identity reflect the new module state without a restart.
-                _data.UpdateModules(newOverride.Modules);
+                // Merge against the base config and apply to in-memory state immediately so
+                // newly added wallboxes (OCPP), virtual telemetries, and module toggles take
+                // effect without a restart.
+                AppConfig? baseCfg = null;
+                string? baseConfigPath = ResolveConfigPath();
+                if (!string.IsNullOrEmpty(baseConfigPath) && System.IO.File.Exists(baseConfigPath))
+                {
+                    try
+                    {
+                        baseCfg = JsonSerializer.Deserialize<AppConfig>(
+                            System.IO.File.ReadAllText(baseConfigPath), options);
+                    }
+                    catch { /* fall back to merging onto current in-memory config */ }
+                }
+                _data.ApplyConfigOverride(newOverride, baseCfg);
 
                 return Ok();
             }

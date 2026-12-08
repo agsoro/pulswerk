@@ -34,7 +34,9 @@ export function ConfigPage() {
 
     // Editor state
     const [editingDevice, setEditingDevice] = useState<DeviceConfig | null>(null);
+    const [originalDeviceId, setOriginalDeviceId] = useState<string | null>(null);
     const [editingConnection, setEditingConnection] = useState<ConnectionConfig | null>(null);
+    const [originalConnectionId, setOriginalConnectionId] = useState<string | null>(null);
     const [scanOpen, setScanOpen] = useState(false);
     const [connectionTypes, setConnectionTypes] = useState<ConnectionTypeMeta[]>([]);
     const [deviceTypes, setDeviceTypes] = useState<DeviceTypeMeta[]>([]);
@@ -158,25 +160,44 @@ export function ConfigPage() {
     };
 
     const handleSaveDevice = () => {
-        if (!editingDevice || !editingDevice.id || !editingDevice.name) {
+        const trimmedId = editingDevice?.id?.trim() ?? '';
+        const trimmedName = editingDevice?.name?.trim() ?? '';
+        if (!editingDevice || !trimmedId || !trimmedName) {
             notify.error('ID and Name are required.');
+            return;
+        }
+
+        const savedDevice: DeviceConfig = {
+            ...editingDevice,
+            id: trimmedId,
+            name: trimmedName,
+        };
+
+        const currentDevices = config?.override.devices || [];
+        const isDuplicateId =
+            (originalDeviceId === null || trimmedId !== originalDeviceId) &&
+            currentDevices.some((d) => d.id === trimmedId);
+        if (isDuplicateId) {
+            notify.error(`A device with ID "${trimmedId}" already exists.`);
             return;
         }
 
         setConfig((prev) => {
             if (!prev) return prev;
-            const currentDevices = prev.override.devices || [];
-            const idx = currentDevices.findIndex((d) => d.id === editingDevice.id);
+            const list = prev.override.devices || [];
+            const lookupId = originalDeviceId ?? trimmedId;
+            const idx = list.findIndex((d) => d.id === lookupId);
             const nextDevices =
                 idx >= 0
-                    ? currentDevices.map((d, i) => (i === idx ? editingDevice : d))
-                    : [...currentDevices, editingDevice];
+                    ? list.map((d, i) => (i === idx ? savedDevice : d))
+                    : [...list, savedDevice];
             return {
                 ...prev,
                 override: { ...prev.override, devices: nextDevices },
             };
         });
         setEditingDevice(null);
+        setOriginalDeviceId(null);
     };
 
     const handleDeleteDevice = async (id: string) => {
@@ -196,25 +217,42 @@ export function ConfigPage() {
     };
 
     const handleSaveConnection = () => {
-        if (!editingConnection || !editingConnection.id || !editingConnection.type) {
+        const trimmedId = editingConnection?.id?.trim() ?? '';
+        if (!editingConnection || !trimmedId || !editingConnection.type) {
             notify.error('ID and Type are required.');
+            return;
+        }
+
+        const savedConnection: ConnectionConfig = {
+            ...editingConnection,
+            id: trimmedId,
+        };
+
+        const currentConns = config?.override.connections || [];
+        const isDuplicateId =
+            (originalConnectionId === null || trimmedId !== originalConnectionId) &&
+            currentConns.some((c) => c.id === trimmedId);
+        if (isDuplicateId) {
+            notify.error(`A connection with ID "${trimmedId}" already exists.`);
             return;
         }
 
         setConfig((prev) => {
             if (!prev) return prev;
-            const currentConns = prev.override.connections || [];
-            const idx = currentConns.findIndex((c) => c.id === editingConnection.id);
+            const list = prev.override.connections || [];
+            const lookupId = originalConnectionId ?? trimmedId;
+            const idx = list.findIndex((c) => c.id === lookupId);
             const nextConns =
                 idx >= 0
-                    ? currentConns.map((c, i) => (i === idx ? editingConnection : c))
-                    : [...currentConns, editingConnection];
+                    ? list.map((c, i) => (i === idx ? savedConnection : c))
+                    : [...list, savedConnection];
             return {
                 ...prev,
                 override: { ...prev.override, connections: nextConns },
             };
         });
         setEditingConnection(null);
+        setOriginalConnectionId(null);
     };
 
     const handleDeleteConnection = async (id: string) => {
@@ -332,7 +370,10 @@ export function ConfigPage() {
                                 size="sm"
                                 icon="fa-pen"
                                 aria-label={`Edit ${c.name || c.id}`}
-                                onClick={() => setEditingConnection({ ...c })}
+                                onClick={() => {
+                                    setOriginalConnectionId(c.id);
+                                    setEditingConnection({ ...c });
+                                }}
                             />
                             <Button
                                 variant="danger"
@@ -408,13 +449,14 @@ export function ConfigPage() {
                                     variant="secondary"
                                     size="sm"
                                     icon="fa-plus"
-                                    onClick={() =>
+                                    onClick={() => {
+                                        setOriginalConnectionId(null);
                                         setEditingConnection({
                                             id: '',
                                             type: 'modbus-tcp',
                                             address: '',
-                                        })
-                                    }
+                                        });
+                                    }}
                                     className="bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 border-amber-500/20"
                                 >
                                     Add
@@ -458,14 +500,15 @@ export function ConfigPage() {
                                 variant="secondary"
                                 size="sm"
                                 icon="fa-plus"
-                                onClick={() =>
+                                onClick={() => {
+                                    setOriginalDeviceId(null);
                                     setEditingDevice({
                                         id: '',
                                         name: '',
                                         deviceType: 'virtual',
                                         telemetries: [],
-                                    })
-                                }
+                                    });
+                                }}
                                 className="bg-sky-500/10 hover:bg-sky-500/20 text-sky-400 border-sky-500/20"
                             >
                                 Add Device
@@ -476,7 +519,8 @@ export function ConfigPage() {
                     <DeviceList
                         baseDevices={config.base.devices || []}
                         overrideDevices={config.override.devices || []}
-                        onEdit={(d) =>
+                        onEdit={(d) => {
+                            setOriginalDeviceId(d.id);
                             setEditingDevice({
                                 ...d,
                                 telemetries: d.telemetries
@@ -485,8 +529,8 @@ export function ConfigPage() {
                                           path: tel.path ? [...tel.path] : tel.path,
                                       }))
                                     : d.telemetries,
-                            })
-                        }
+                            });
+                        }}
                         onDelete={(id) => void handleDeleteDevice(id)}
                         readOnly={!canEdit}
                     />
@@ -501,12 +545,15 @@ export function ConfigPage() {
 
             <EditorModal
                 title={
-                    editingConnection?.id
-                        ? `Edit Connection: ${editingConnection.id}`
+                    originalConnectionId
+                        ? `Edit Connection: ${originalConnectionId}`
                         : 'New Connection'
                 }
                 isOpen={Boolean(editingConnection)}
-                onClose={() => setEditingConnection(null)}
+                onClose={() => {
+                    setEditingConnection(null);
+                    setOriginalConnectionId(null);
+                }}
                 onSave={handleSaveConnection}
             >
                 {editingConnection &&
@@ -609,9 +656,16 @@ export function ConfigPage() {
             </EditorModal>
 
             <EditorModal
-                title={editingDevice?.id ? `Edit Device: ${editingDevice.name}` : 'New Device'}
+                title={
+                    originalDeviceId
+                        ? `Edit Device: ${editingDevice?.name || originalDeviceId}`
+                        : 'New Device'
+                }
                 isOpen={Boolean(editingDevice)}
-                onClose={() => setEditingDevice(null)}
+                onClose={() => {
+                    setEditingDevice(null);
+                    setOriginalDeviceId(null);
+                }}
                 onSave={handleSaveDevice}
             >
                 {editingDevice &&

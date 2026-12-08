@@ -60,7 +60,7 @@ namespace Pulswerk.Dashboard
         private System.Threading.Timer? _healthTimer;
 
         // ── Virtual telemetry tracking ───────────────────────────────────────
-        private readonly List<(string Key, string Formula, string? Units, DeviceConfig Device)> _virtualTelemetries = new();
+        private volatile List<(string Key, string Formula, string? Units, DeviceConfig Device)> _virtualTelemetries = new();
 
         // ── Calculation engine ───────────────────────────────────────────────
         private readonly CalculationEngine _calc;
@@ -136,6 +136,105 @@ namespace Pulswerk.Dashboard
         }
 
         // ── Config helpers ───────────────────────────────────────────────────
+
+        /// <summary>
+        /// Applies a saved config override (connections, devices, modules) to the in-memory
+        /// config so newly added OCPP wallboxes, virtual telemetries, and module toggles
+        /// take effect immediately without a restart.
+        /// </summary>
+        public void ApplyConfigOverride(AppConfig overrideCfg, AppConfig? baseCfg = null)
+        {
+            if (overrideCfg == null) return;
+
+            var source = baseCfg ?? _config;
+
+            var mergedConnections = new List<ConnectionConfig>(source.Connections ?? new());
+            if (overrideCfg.Connections != null)
+            {
+                foreach (var c in overrideCfg.Connections)
+                {
+                    int idx = mergedConnections.FindIndex(x => x.Id == c.Id);
+                    if (idx >= 0) mergedConnections[idx] = c;
+                    else mergedConnections.Add(c);
+                }
+            }
+
+            var mergedDevices = new List<DeviceConfig>(source.Devices ?? new());
+            if (overrideCfg.Devices != null)
+            {
+                foreach (var d in overrideCfg.Devices)
+                {
+                    int idx = mergedDevices.FindIndex(x => x.Id == d.Id);
+                    if (idx >= 0) mergedDevices[idx] = d;
+                    else mergedDevices.Add(d);
+                }
+            }
+
+            // Preserve any runtime-injected synthetic EMS device if not already present
+            var existingEms = _config.Devices.FirstOrDefault(d =>
+                d.DeviceType.Equals("ems", StringComparison.OrdinalIgnoreCase));
+            if (existingEms != null && !mergedDevices.Any(d =>
+                d.Id.Equals(existingEms.Id, StringComparison.OrdinalIgnoreCase)))
+            {
+                mergedDevices.Add(existingEms);
+            }
+
+            var updatedConfig = new AppConfig(
+                overrideCfg.InfluxDb ?? _config.InfluxDb,
+                overrideCfg.Database ?? _config.Database,
+                overrideCfg.Polling ?? _config.Polling,
+                mergedConnections,
+                mergedDevices,
+                overrideCfg.Server ?? _config.Server,
+                overrideCfg.Modules ?? _config.Modules,
+                overrideCfg.Latitude ?? _config.Latitude,
+                overrideCfg.Longitude ?? _config.Longitude,
+                overrideCfg.Controls ?? _config.Controls,
+                overrideCfg.Mobilithek ?? _config.Mobilithek
+            );
+
+            var newVirtuals = new List<(string Key, string Formula, string? Units, DeviceConfig Device)>();
+            foreach (var device in updatedConfig.Devices)
+            {
+                if (device.DeviceType == "virtual" && device.Telemetries != null)
+                {
+                    foreach (var dp in device.Telemetries)
+                    {
+                        if (!string.IsNullOrWhiteSpace(dp.Formula))
+                        {
+                            newVirtuals.Add(($"{device.Id}_{dp.Id}", dp.Formula, dp.Units, device));
+                        }
+                    }
+                }
+            }
+
+            lock (_cacheLock)
+            {
+                _config = updatedConfig;
+
+                // Ensure stateless OCPP drivers are registered immediately so newly added
+                // wallboxes appear in /api/wallboxes, Assets, TelemetryList, and WriteBack.
+                foreach (var device in updatedConfig.Devices)
+                {
+                    if (device.DeviceType.Equals("ocpp", StringComparison.OrdinalIgnoreCase) &&
+                        !Drivers.ContainsKey(device.Name))
+                    {
+                        Drivers[device.Name] = new Pulswerk.Drivers.Ocpp.OcppDriver();
+                    }
+                    else if (device.DeviceType.Equals("ocpp-master", StringComparison.OrdinalIgnoreCase) &&
+                        !Drivers.ContainsKey(device.Name))
+                    {
+                        Drivers[device.Name] = new Pulswerk.Drivers.Ocpp.OcppMasterDriver();
+                    }
+                }
+
+                RegisterAllKnownKeys();
+                _cachedTelemetries = null;
+                _cacheTimestamp = DateTime.MinValue;
+            }
+
+            _virtualTelemetries = newVirtuals;
+        }
 
         /// <summary>
         /// Replaces the Modules portion of the in-memory config so module toggles

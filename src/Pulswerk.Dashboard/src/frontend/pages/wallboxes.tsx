@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'preact/hooks';
+import { useState, useEffect, useCallback, useMemo } from 'preact/hooks';
 import { t } from '../i18n';
 import { apiGet, apiPost, notify } from '../lib';
 import { usePolling } from '../hooks';
@@ -42,12 +42,18 @@ interface WallboxCommandResponse {
     error?: string;
 }
 
+type StatusFilter = 'all' | 'charging' | 'online' | 'offline';
+type ViewMode = 'grid' | 'table';
+
 export function WallboxesPage() {
     const [rfids, setRfids] = useState<RfidMapping[]>([]);
     const [submitting, setSubmitting] = useState<string | null>(null);
     const [showStartModal, setShowStartModal] = useState<string | null>(null);
     const [selectedRfid, setSelectedRfid] = useState<string>('');
     const [customRfid, setCustomRfid] = useState<string>('');
+    const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+    const [searchQuery, setSearchQuery] = useState<string>('');
+    const [viewMode, setViewMode] = useState<ViewMode>('grid');
 
     const fetchWallboxes = useCallback(
         (signal: AbortSignal) => apiGet<Wallbox[]>('/plswk/api/wallboxes', { signal }),
@@ -130,155 +136,366 @@ export function WallboxesPage() {
     }
 
     const onlineCount = wallboxes.filter((w) => w.connected).length;
+    const offlineCount = wallboxes.length - onlineCount;
     const chargingCount = wallboxes.filter((w) => w.status === 'Charging').length;
     const totalPower = wallboxes.reduce((acc, curr) => acc + curr.power, 0);
 
+    const filteredWallboxes = useMemo(() => {
+        const q = searchQuery.trim().toLowerCase();
+        return wallboxes.filter((wb) => {
+            if (statusFilter === 'charging' && wb.status !== 'Charging') return false;
+            if (statusFilter === 'online' && !wb.connected) return false;
+            if (statusFilter === 'offline' && wb.connected) return false;
+            if (q) {
+                const hay = `${wb.name} ${wb.id} ${wb.activeUser} ${wb.status}`.toLowerCase();
+                if (!hay.includes(q)) return false;
+            }
+            return true;
+        });
+    }, [wallboxes, statusFilter, searchQuery]);
+
+    const openStartModal = (wbId: string) => {
+        setSelectedRfid(rfids.length > 0 ? rfids[0].idTag : '');
+        setCustomRfid('');
+        setShowStartModal(wbId);
+    };
+
+    const getStatusVariant = (status: string) =>
+        status === 'Charging'
+            ? ('warning' as const)
+            : status === 'Available'
+              ? ('success' as const)
+              : status === 'Preparing'
+                ? ('info' as const)
+                : ('neutral' as const);
+
     return (
-        <div class="flex flex-col gap-6 w-full page-enter">
+        <div class="flex flex-col gap-3 w-full page-enter">
             {error && (
                 <ErrorState compact message={error} onRetry={() => void refresh()} />
             )}
 
-            {/* Stats Summary cards (preserves .glass .text-2xl E2E selector) */}
-            <div class="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-4">
+            {/* Compact Stats Summary bar (preserves .glass .text-2xl E2E selector) */}
+            <div class="grid grid-cols-3 gap-2.5 sm:gap-3">
                 <KpiCard
                     label={t('wb_online')}
                     value={onlineCount}
+                    subValue={`/ ${wallboxes.length}`}
                     icon="fa-link"
                     accent="emerald"
+                    className="!p-3 sm:!p-3.5"
                 />
                 <KpiCard
                     label={t('wb_active_charging')}
                     value={chargingCount}
                     icon="fa-bolt"
                     accent="amber"
+                    className="!p-3 sm:!p-3.5"
                 />
                 <KpiCard
                     label={t('wb_total_power')}
                     value={`${totalPower.toFixed(1)} kW`}
                     icon="fa-plug"
                     accent="sky"
+                    className="!p-3 sm:!p-3.5"
                 />
             </div>
 
-            {/* Wallbox Grid */}
+            {/* Compact Filter, Search & View Toggle Bar */}
+            {wallboxes.length > 0 && (
+                <div class="flex flex-wrap items-center justify-between gap-2 bg-slate-900/50 border border-white/10 rounded-xl px-3 py-2">
+                    <div class="flex items-center gap-1.5 flex-wrap">
+                        {(
+                            [
+                                { id: 'all', label: `All (${wallboxes.length})` },
+                                { id: 'charging', label: `Charging (${chargingCount})` },
+                                { id: 'online', label: `Online (${onlineCount})` },
+                                { id: 'offline', label: `Offline (${offlineCount})` },
+                            ] as const
+                        ).map((chip) => (
+                            <button
+                                key={chip.id}
+                                type="button"
+                                onClick={() => setStatusFilter(chip.id)}
+                                class={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                                    statusFilter === chip.id
+                                        ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                                        : 'bg-slate-800/60 text-slate-400 border border-transparent hover:text-slate-200 hover:bg-slate-800'
+                                }`}
+                            >
+                                {chip.label}
+                            </button>
+                        ))}
+                    </div>
+
+                    <div class="flex items-center gap-2 ml-auto">
+                        <div class="relative">
+                            <i
+                                class="fas fa-search text-[11px] text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                                aria-hidden="true"
+                            />
+                            <input
+                                type="text"
+                                value={searchQuery}
+                                onInput={(e) =>
+                                    setSearchQuery((e.target as HTMLInputElement).value)
+                                }
+                                placeholder="Filter wallboxes..."
+                                class="bg-slate-950/70 border border-slate-700/80 rounded-lg pl-7 pr-2.5 py-1 text-xs text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none w-44 sm:w-52"
+                            />
+                        </div>
+
+                        <div class="inline-flex rounded-lg bg-slate-950/70 border border-slate-700/80 p-0.5">
+                            <button
+                                type="button"
+                                title="Compact Grid View"
+                                aria-label="Compact Grid View"
+                                onClick={() => setViewMode('grid')}
+                                class={`px-2 py-1 rounded-md text-xs transition-colors cursor-pointer ${
+                                    viewMode === 'grid'
+                                        ? 'bg-sky-500/20 text-sky-300'
+                                        : 'text-slate-400 hover:text-slate-200'
+                                }`}
+                            >
+                                <i class="fas fa-th" aria-hidden="true" />
+                            </button>
+                            <button
+                                type="button"
+                                title="Dense Table View"
+                                aria-label="Dense Table View"
+                                onClick={() => setViewMode('table')}
+                                class={`px-2 py-1 rounded-md text-xs transition-colors cursor-pointer ${
+                                    viewMode === 'table'
+                                        ? 'bg-sky-500/20 text-sky-300'
+                                        : 'text-slate-400 hover:text-slate-200'
+                                }`}
+                            >
+                                <i class="fas fa-list" aria-hidden="true" />
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Wallbox Grid / Dense Table */}
             {wallboxes.length === 0 ? (
                 <EmptyState
                     icon="fa-charging-station"
                     title="No wallboxes configured"
                     description="Connect an OCPP wallbox to monitor live charging sessions and send remote commands."
                 />
+            ) : filteredWallboxes.length === 0 ? (
+                <EmptyState
+                    compact
+                    icon="fa-filter"
+                    title="No wallboxes match filter"
+                    description="Adjust your search or status filter."
+                />
+            ) : viewMode === 'table' ? (
+                <div class="bg-slate-800/80 border border-slate-700/70 rounded-xl overflow-x-auto shadow-lg">
+                    <table class="lv-table w-full text-xs">
+                        <thead>
+                            <tr>
+                                <th>Wallbox</th>
+                                <th>Link</th>
+                                <th>{t('wb_status')}</th>
+                                <th class="text-right">{t('wb_power')}</th>
+                                <th class="text-right">{t('wb_total_energy')}</th>
+                                <th>{t('wb_curr_volt')}</th>
+                                <th>{t('wb_active_user')}</th>
+                                <th class="text-right">Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {filteredWallboxes.map((wb) => {
+                                const isBusy = submitting !== null;
+                                return (
+                                    <tr key={wb.id} class="hover:bg-white/[0.03]">
+                                        <td class="py-2">
+                                            <div class="font-semibold text-slate-100 leading-tight">
+                                                {wb.name}
+                                            </div>
+                                            <div class="text-[11px] text-slate-400 font-mono">
+                                                {wb.id}
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <StatusBadge
+                                                variant={wb.connected ? 'success' : 'danger'}
+                                                dot
+                                            >
+                                                {wb.connected
+                                                    ? t('wb_online')
+                                                    : t('status_offline').charAt(0).toUpperCase() +
+                                                      t('status_offline').slice(1)}
+                                            </StatusBadge>
+                                        </td>
+                                        <td>
+                                            <StatusBadge variant={getStatusVariant(wb.status)} dot>
+                                                {wb.status}
+                                            </StatusBadge>
+                                        </td>
+                                        <td class="text-right font-mono font-bold text-sky-400 tabular-nums">
+                                            {wb.power.toFixed(2)} kW
+                                        </td>
+                                        <td class="text-right font-mono text-slate-200 tabular-nums">
+                                            {wb.energyImport.toFixed(1)} kWh
+                                        </td>
+                                        <td class="font-mono text-slate-300 tabular-nums whitespace-nowrap">
+                                            {wb.current.toFixed(1)} A · {wb.voltage.toFixed(0)} V ·{' '}
+                                            {wb.phases || 3}P
+                                        </td>
+                                        <td class="font-mono text-slate-200 max-w-[140px] truncate">
+                                            {wb.activeUser}
+                                        </td>
+                                        <td class="text-right whitespace-nowrap">
+                                            <div class="inline-flex items-center gap-1.5">
+                                                <Button
+                                                    variant="secondary"
+                                                    size="sm"
+                                                    icon="fa-key"
+                                                    loading={submitting === `${wb.id}-unlock`}
+                                                    disabled={isBusy || !wb.connected}
+                                                    onClick={() => void handleCommand(wb.id, 'unlock')}
+                                                    className="!py-1 !px-2 text-[11px]"
+                                                >
+                                                    {t('wb_unlock')}
+                                                </Button>
+                                                {wb.status === 'Charging' ? (
+                                                    <Button
+                                                        variant="danger"
+                                                        size="sm"
+                                                        icon="fa-stop"
+                                                        loading={submitting === `${wb.id}-stop`}
+                                                        disabled={isBusy || !wb.connected}
+                                                        onClick={() => void handleCommand(wb.id, 'stop')}
+                                                        className="!py-1 !px-2 text-[11px]"
+                                                    >
+                                                        {t('wb_stop_charge')}
+                                                    </Button>
+                                                ) : (
+                                                    <Button
+                                                        variant="secondary"
+                                                        size="sm"
+                                                        icon="fa-play"
+                                                        disabled={isBusy || !wb.connected}
+                                                        onClick={() => openStartModal(wb.id)}
+                                                        className="!py-1 !px-2 text-[11px] border-emerald-500/30 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20"
+                                                    >
+                                                        {t('wb_start_charge')}
+                                                    </Button>
+                                                )}
+                                            </div>
+                                        </td>
+                                    </tr>
+                                );
+                            })}
+                        </tbody>
+                    </table>
+                </div>
             ) : (
-                <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6">
-                    {wallboxes.map((wb) => {
+                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-3">
+                    {filteredWallboxes.map((wb) => {
                         const isBusy = submitting !== null;
-                        const statusVariant =
-                            wb.status === 'Charging'
-                                ? 'warning'
-                                : wb.status === 'Available'
-                                  ? 'success'
-                                  : wb.status === 'Preparing'
-                                    ? 'info'
-                                    : 'neutral';
+                        const statusVariant = getStatusVariant(wb.status);
+                        const chargePct = Math.min(100, (wb.power / 11) * 100);
 
                         return (
                             <div
                                 key={wb.id}
-                                class="bg-slate-800 border border-slate-700/70 rounded-xl overflow-hidden flex flex-col shadow-lg transition-transform duration-150 hover:scale-[1.01]"
+                                class="bg-slate-800 border border-slate-700/70 rounded-xl overflow-hidden flex flex-col shadow-md transition-colors duration-150 hover:border-slate-600"
                             >
-                                {/* Card Header */}
-                                <div class="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-700/70 flex justify-between items-center bg-black/10">
-                                    <div>
-                                        <h3 class="font-bold text-slate-100 text-base">{wb.name}</h3>
-                                        <p class="text-xs text-slate-400 font-mono mt-0.5">{wb.id}</p>
-                                    </div>
-                                    <div class="flex items-center gap-2">
-                                        <StatusBadge
-                                            variant={wb.connected ? 'success' : 'danger'}
-                                            dot
+                                {/* Compact Card Header */}
+                                <div class="px-3 py-2 border-b border-slate-700/70 flex justify-between items-center gap-2 bg-black/15">
+                                    <div class="min-w-0">
+                                        <h3
+                                            class="font-bold text-slate-100 text-sm leading-tight truncate"
+                                            title={wb.name}
                                         >
-                                            {wb.connected
-                                                ? t('wb_online')
-                                                : t('status_offline').charAt(0).toUpperCase() +
-                                                  t('status_offline').slice(1)}
-                                        </StatusBadge>
+                                            {wb.name}
+                                        </h3>
+                                        <p
+                                            class="text-[11px] text-slate-400 font-mono truncate"
+                                            title={wb.id}
+                                        >
+                                            {wb.id}
+                                        </p>
                                     </div>
+                                    <StatusBadge
+                                        variant={wb.connected ? 'success' : 'danger'}
+                                        dot
+                                        className="shrink-0 !text-[10px] !px-2 !py-0.5"
+                                    >
+                                        {wb.connected
+                                            ? t('wb_online')
+                                            : t('status_offline').charAt(0).toUpperCase() +
+                                              t('status_offline').slice(1)}
+                                    </StatusBadge>
                                 </div>
 
-                                {/* Card Body */}
-                                <div class="p-4 sm:p-6 grid grid-cols-2 gap-3 sm:gap-4 flex-1">
-                                    <div class="flex flex-col gap-1">
-                                        <span class="text-[0.68rem] font-bold text-slate-400 uppercase tracking-wider">
-                                            {t('wb_status')}
-                                        </span>
-                                        <div>
-                                            <StatusBadge variant={statusVariant} dot>
-                                                {wb.status}
-                                            </StatusBadge>
-                                        </div>
-                                    </div>
-
-                                    <div class="flex flex-col gap-1">
-                                        <span class="text-[0.68rem] font-bold text-slate-400 uppercase tracking-wider">
-                                            {t('wb_active_user')}
-                                        </span>
-                                        <span class="text-sm font-semibold text-slate-100 font-mono truncate">
-                                            {wb.activeUser}
-                                        </span>
-                                    </div>
-
-                                    <div class="flex flex-col gap-1">
-                                        <span class="text-[0.68rem] font-bold text-slate-400 uppercase tracking-wider">
-                                            {t('wb_power')}
-                                        </span>
-                                        <span class="text-lg font-black text-sky-400">
+                                {/* Compact Card Body */}
+                                <div class="px-3 py-2.5 flex flex-col gap-2 flex-1">
+                                    {/* Status + Live Power on one row */}
+                                    <div class="flex items-center justify-between gap-2">
+                                        <StatusBadge
+                                            variant={statusVariant}
+                                            dot
+                                            className="!text-[11px] !px-2 !py-0.5"
+                                        >
+                                            {wb.status}
+                                        </StatusBadge>
+                                        <span class="text-base font-black text-sky-400 font-mono tabular-nums">
                                             {wb.power.toFixed(2)} kW
                                         </span>
                                     </div>
 
-                                    <div class="flex flex-col gap-1">
-                                        <span class="text-[0.68rem] font-bold text-slate-400 uppercase tracking-wider">
-                                            {t('wb_total_energy')}
-                                        </span>
-                                        <span class="text-sm font-semibold text-slate-100 font-mono">
-                                            {wb.energyImport.toFixed(1)} kWh
-                                        </span>
+                                    {/* User + Energy compact 2-col row */}
+                                    <div class="grid grid-cols-2 gap-2 text-xs pt-1 border-t border-slate-700/40">
+                                        <div class="min-w-0">
+                                            <span class="text-[10px] font-semibold text-slate-500 uppercase tracking-wider block">
+                                                {t('wb_active_user')}
+                                            </span>
+                                            <span
+                                                class="text-xs font-medium text-slate-200 font-mono truncate block"
+                                                title={wb.activeUser}
+                                            >
+                                                {wb.activeUser}
+                                            </span>
+                                        </div>
+                                        <div class="text-right">
+                                            <span class="text-[10px] font-semibold text-slate-500 uppercase tracking-wider block">
+                                                {t('wb_total_energy')}
+                                            </span>
+                                            <span class="text-xs font-medium text-slate-200 font-mono tabular-nums">
+                                                {wb.energyImport.toFixed(1)} kWh
+                                            </span>
+                                        </div>
                                     </div>
 
-                                    <div class="col-span-2 border-t border-slate-700/40 pt-3 mt-1 grid grid-cols-2 gap-4">
-                                        <div>
-                                            <span class="text-[0.65rem] font-bold text-slate-500 uppercase tracking-wider">
-                                                {t('wb_curr_volt')}
-                                            </span>
-                                            <div class="text-xs font-semibold text-slate-300 mt-0.5">
-                                                {wb.current.toFixed(1)} A &nbsp;·&nbsp;{' '}
-                                                {wb.voltage.toFixed(0)} V &nbsp;·&nbsp;{' '}
-                                                {wb.phases || 3}P
-                                            </div>
-                                        </div>
+                                    {/* Electrical telemetry + optional compact charge bar */}
+                                    <div class="flex items-center justify-between gap-2 text-[11px] text-slate-400 font-mono tabular-nums">
+                                        <span>
+                                            {wb.current.toFixed(1)} A · {wb.voltage.toFixed(0)} V ·{' '}
+                                            {wb.phases || 3}P
+                                        </span>
                                         {wb.status === 'Charging' && (
-                                            <div class="flex flex-col gap-1">
-                                                <div class="flex justify-between items-center text-[0.65rem] font-bold text-slate-500 uppercase tracking-wider">
-                                                    <span>{t('wb_charge_rate')}</span>
-                                                    <span class="text-amber-400">
-                                                        {((wb.power / 11) * 100).toFixed(0)}%
-                                                    </span>
-                                                </div>
-                                                <div class="w-full bg-slate-900 rounded-full h-2 overflow-hidden border border-slate-700/50 mt-1">
-                                                    <div
-                                                        class="bg-gradient-to-r from-amber-500 to-yellow-400 h-full rounded-full transition-all duration-500"
-                                                        style={{
-                                                            width: `${Math.min(100, (wb.power / 11) * 100)}%`,
-                                                        }}
-                                                    ></div>
-                                                </div>
-                                            </div>
+                                            <span class="text-amber-400 font-semibold">
+                                                {chargePct.toFixed(0)}%
+                                            </span>
                                         )}
                                     </div>
+                                    {wb.status === 'Charging' && (
+                                        <div class="w-full bg-slate-900 rounded-full h-1.5 overflow-hidden border border-slate-700/50">
+                                            <div
+                                                class="bg-gradient-to-r from-amber-500 to-yellow-400 h-full rounded-full transition-all duration-500"
+                                                style={{ width: `${chargePct}%` }}
+                                            ></div>
+                                        </div>
+                                    )}
                                 </div>
 
-                                {/* Card Footer Actions (preserves .px-6.py-4.border-t button E2E selector) */}
-                                <div class="px-6 py-4 border-t border-slate-700/60 bg-black/10 flex items-center justify-end gap-2">
+                                {/* Compact Card Footer (preserves .px-6.py-4.border-t button E2E selector) */}
+                                <div class="px-6 py-4 !px-3 !py-2 border-t border-slate-700/60 bg-black/15 flex items-center justify-end gap-1.5">
                                     <Button
                                         variant="secondary"
                                         size="sm"
@@ -286,7 +503,7 @@ export function WallboxesPage() {
                                         loading={submitting === `${wb.id}-unlock`}
                                         disabled={isBusy || !wb.connected}
                                         onClick={() => void handleCommand(wb.id, 'unlock')}
-                                        className="min-h-[44px]"
+                                        className="!py-1.5 !px-2.5 !text-xs"
                                     >
                                         {t('wb_unlock')}
                                     </Button>
@@ -298,7 +515,7 @@ export function WallboxesPage() {
                                             loading={submitting === `${wb.id}-stop`}
                                             disabled={isBusy || !wb.connected}
                                             onClick={() => void handleCommand(wb.id, 'stop')}
-                                            className="min-h-[44px]"
+                                            className="!py-1.5 !px-2.5 !text-xs"
                                         >
                                             {t('wb_stop_charge')}
                                         </Button>
@@ -308,14 +525,8 @@ export function WallboxesPage() {
                                             size="sm"
                                             icon="fa-play"
                                             disabled={isBusy || !wb.connected}
-                                            onClick={() => {
-                                                setSelectedRfid(
-                                                    rfids.length > 0 ? rfids[0].idTag : ''
-                                                );
-                                                setCustomRfid('');
-                                                setShowStartModal(wb.id);
-                                            }}
-                                            className="min-h-[44px] border-emerald-500/30 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20"
+                                            onClick={() => openStartModal(wb.id)}
+                                            className="!py-1.5 !px-2.5 !text-xs border-emerald-500/30 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20"
                                         >
                                             {t('wb_start_charge')}
                                         </Button>
