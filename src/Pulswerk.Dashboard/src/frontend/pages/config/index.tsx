@@ -167,10 +167,21 @@ export function ConfigPage() {
             return;
         }
 
+        const cleanPath = (p?: string[] | null): string[] | undefined => {
+            if (!p) return undefined;
+            const cleaned = p.map((s) => s.trim()).filter(Boolean);
+            return cleaned.length > 0 ? cleaned : undefined;
+        };
+
         const savedDevice: DeviceConfig = {
             ...editingDevice,
             id: trimmedId,
             name: trimmedName,
+            path: cleanPath(editingDevice.path),
+            telemetries: editingDevice.telemetries?.map((tel) => ({
+                ...tel,
+                path: cleanPath(tel.path) ?? null,
+            })),
         };
 
         const currentDevices = config?.override.devices || [];
@@ -795,14 +806,10 @@ export function ConfigPage() {
                                                 value={editingDevice[field.key]}
                                                 onChange={(val) => {
                                                     if (field.key === 'path') {
+                                                        const raw = val ? String(val) : '';
                                                         setEditingDevice({
                                                             ...editingDevice,
-                                                            path: val
-                                                                ? String(val)
-                                                                      .split('/')
-                                                                      .map((s) => s.trim())
-                                                                      .filter(Boolean)
-                                                                : undefined,
+                                                            path: raw ? raw.split('/') : undefined,
                                                         });
                                                     } else {
                                                         setEditingDevice({
@@ -934,15 +941,9 @@ export function ConfigPage() {
                                                                     const val = (
                                                                         e.target as HTMLInputElement
                                                                     ).value;
-                                                                    const parsedPath = val
-                                                                        ? val
-                                                                              .split('/')
-                                                                              .map((s) => s.trim())
-                                                                              .filter(Boolean)
-                                                                        : null;
                                                                     updateEditingTelemetry(i, (item) => ({
                                                                         ...item,
-                                                                        path: parsedPath,
+                                                                        path: val ? val.split('/') : null,
                                                                     }));
                                                                 }}
                                                             />

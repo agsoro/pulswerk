@@ -1216,6 +1216,7 @@ namespace Pulswerk.Dashboard.Controllers
                     return new {
                         id = d.Id,
                         name = d.Name,
+                        path = d.Path ?? new List<string>(),
                         connected = Pulswerk.Drivers.Ocpp.OcppManagerService.Instance.IsConnected(d.Id),
                         status = telemetry.GetValueOrDefault("status", "Unavailable"),
                         power = telemetry.GetValueOrDefault("power", 0.0),

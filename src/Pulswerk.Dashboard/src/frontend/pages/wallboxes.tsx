@@ -15,6 +15,7 @@ import {
 interface Wallbox {
     id: string;
     name: string;
+    path?: string[];
     connected: boolean;
     status: string;
     power: number;
@@ -23,6 +24,15 @@ interface Wallbox {
     voltage: number;
     phases?: number;
     activeUser: string;
+}
+
+interface WallboxGroup {
+    key: string;
+    label: string;
+    items: Wallbox[];
+    onlineCount: number;
+    chargingCount: number;
+    totalPower: number;
 }
 
 interface RfidMapping {
@@ -54,6 +64,7 @@ export function WallboxesPage() {
     const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
     const [searchQuery, setSearchQuery] = useState<string>('');
     const [viewMode, setViewMode] = useState<ViewMode>('grid');
+    const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
 
     const fetchWallboxes = useCallback(
         (signal: AbortSignal) => apiGet<Wallbox[]>('/plswk/api/wallboxes', { signal }),
@@ -147,12 +158,51 @@ export function WallboxesPage() {
             if (statusFilter === 'online' && !wb.connected) return false;
             if (statusFilter === 'offline' && wb.connected) return false;
             if (q) {
-                const hay = `${wb.name} ${wb.id} ${wb.activeUser} ${wb.status}`.toLowerCase();
+                const pathStr = wb.path?.join(' / ') || '';
+                const hay = `${wb.name} ${wb.id} ${wb.activeUser} ${wb.status} ${pathStr}`.toLowerCase();
                 if (!hay.includes(q)) return false;
             }
             return true;
         });
     }, [wallboxes, statusFilter, searchQuery]);
+
+    const hasAnyPath = useMemo(
+        () => wallboxes.some((wb) => Array.isArray(wb.path) && wb.path.length > 0),
+        [wallboxes]
+    );
+
+    const groupedWallboxes = useMemo<WallboxGroup[]>(() => {
+        const map = new Map<string, Wallbox[]>();
+        for (const wb of filteredWallboxes) {
+            const segments = (wb.path || []).map((s) => s.trim()).filter(Boolean);
+            const key = segments.length > 0 ? segments.join(' / ') : '__unassigned__';
+            const list = map.get(key);
+            if (list) list.push(wb);
+            else map.set(key, [wb]);
+        }
+
+        const keys = Array.from(map.keys()).sort((a, b) => {
+            if (a === '__unassigned__') return 1;
+            if (b === '__unassigned__') return -1;
+            return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+        });
+
+        return keys.map((key) => {
+            const items = map.get(key)!;
+            return {
+                key,
+                label: key === '__unassigned__' ? 'Unassigned' : key,
+                items,
+                onlineCount: items.filter((w) => w.connected).length,
+                chargingCount: items.filter((w) => w.status === 'Charging').length,
+                totalPower: items.reduce((acc, w) => acc + w.power, 0),
+            };
+        });
+    }, [filteredWallboxes]);
+
+    const toggleGroup = (key: string) => {
+        setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
+    };
 
     const openStartModal = (wbId: string) => {
         setSelectedRfid(rfids.length > 0 ? rfids[0].idTag : '');
@@ -291,248 +341,315 @@ export function WallboxesPage() {
                     title="No wallboxes match filter"
                     description="Adjust your search or status filter."
                 />
-            ) : viewMode === 'table' ? (
-                <div class="bg-slate-800/80 border border-slate-700/70 rounded-xl overflow-x-auto shadow-lg">
-                    <table class="lv-table w-full text-xs">
-                        <thead>
-                            <tr>
-                                <th>Wallbox</th>
-                                <th>Link</th>
-                                <th>{t('wb_status')}</th>
-                                <th class="text-right">{t('wb_power')}</th>
-                                <th class="text-right">{t('wb_total_energy')}</th>
-                                <th>{t('wb_curr_volt')}</th>
-                                <th>{t('wb_active_user')}</th>
-                                <th class="text-right">Actions</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {filteredWallboxes.map((wb) => {
-                                const isBusy = submitting !== null;
-                                return (
-                                    <tr key={wb.id} class="hover:bg-white/[0.03]">
-                                        <td class="py-2">
-                                            <div class="font-semibold text-slate-100 leading-tight">
-                                                {wb.name}
-                                            </div>
-                                            <div class="text-[11px] text-slate-400 font-mono">
-                                                {wb.id}
-                                            </div>
-                                        </td>
-                                        <td>
-                                            <StatusBadge
-                                                variant={wb.connected ? 'success' : 'danger'}
-                                                dot
-                                            >
-                                                {wb.connected
-                                                    ? t('wb_online')
-                                                    : t('status_offline').charAt(0).toUpperCase() +
-                                                      t('status_offline').slice(1)}
-                                            </StatusBadge>
-                                        </td>
-                                        <td>
-                                            <StatusBadge variant={getStatusVariant(wb.status)} dot>
-                                                {wb.status}
-                                            </StatusBadge>
-                                        </td>
-                                        <td class="text-right font-mono font-bold text-sky-400 tabular-nums">
-                                            {wb.power.toFixed(2)} kW
-                                        </td>
-                                        <td class="text-right font-mono text-slate-200 tabular-nums">
-                                            {wb.energyImport.toFixed(1)} kWh
-                                        </td>
-                                        <td class="font-mono text-slate-300 tabular-nums whitespace-nowrap">
-                                            {wb.current.toFixed(1)} A · {wb.voltage.toFixed(0)} V ·{' '}
-                                            {wb.phases || 3}P
-                                        </td>
-                                        <td class="font-mono text-slate-200 max-w-[140px] truncate">
-                                            {wb.activeUser}
-                                        </td>
-                                        <td class="text-right whitespace-nowrap">
-                                            <div class="inline-flex items-center gap-1.5">
-                                                <Button
-                                                    variant="secondary"
-                                                    size="sm"
-                                                    icon="fa-key"
-                                                    loading={submitting === `${wb.id}-unlock`}
-                                                    disabled={isBusy || !wb.connected}
-                                                    onClick={() => void handleCommand(wb.id, 'unlock')}
-                                                    className="!py-1 !px-2 text-[11px]"
-                                                >
-                                                    {t('wb_unlock')}
-                                                </Button>
-                                                {wb.status === 'Charging' ? (
-                                                    <Button
-                                                        variant="danger"
-                                                        size="sm"
-                                                        icon="fa-stop"
-                                                        loading={submitting === `${wb.id}-stop`}
-                                                        disabled={isBusy || !wb.connected}
-                                                        onClick={() => void handleCommand(wb.id, 'stop')}
-                                                        className="!py-1 !px-2 text-[11px]"
-                                                    >
-                                                        {t('wb_stop_charge')}
-                                                    </Button>
-                                                ) : (
-                                                    <Button
-                                                        variant="secondary"
-                                                        size="sm"
-                                                        icon="fa-play"
-                                                        disabled={isBusy || !wb.connected}
-                                                        onClick={() => openStartModal(wb.id)}
-                                                        className="!py-1 !px-2 text-[11px] border-emerald-500/30 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20"
-                                                    >
-                                                        {t('wb_start_charge')}
-                                                    </Button>
-                                                )}
-                                            </div>
-                                        </td>
-                                    </tr>
-                                );
-                            })}
-                        </tbody>
-                    </table>
-                </div>
             ) : (
-                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-3">
-                    {filteredWallboxes.map((wb) => {
-                        const isBusy = submitting !== null;
-                        const statusVariant = getStatusVariant(wb.status);
-                        const chargePct = Math.min(100, (wb.power / 11) * 100);
-
+                <div class="flex flex-col gap-4">
+                    {groupedWallboxes.map((group) => {
+                        const isCollapsed = Boolean(collapsedGroups[group.key]);
+                        const showHeader = hasAnyPath;
                         return (
-                            <div
-                                key={wb.id}
-                                class="bg-slate-800 border border-slate-700/70 rounded-xl overflow-hidden flex flex-col shadow-md transition-colors duration-150 hover:border-slate-600"
-                            >
-                                {/* Compact Card Header */}
-                                <div class="px-3 py-2 border-b border-slate-700/70 flex justify-between items-center gap-2 bg-black/15">
-                                    <div class="min-w-0">
-                                        <h3
-                                            class="font-bold text-slate-100 text-sm leading-tight truncate"
-                                            title={wb.name}
-                                        >
-                                            {wb.name}
-                                        </h3>
-                                        <p
-                                            class="text-[11px] text-slate-400 font-mono truncate"
-                                            title={wb.id}
-                                        >
-                                            {wb.id}
-                                        </p>
-                                    </div>
-                                    <StatusBadge
-                                        variant={wb.connected ? 'success' : 'danger'}
-                                        dot
-                                        className="shrink-0 !text-[10px] !px-2 !py-0.5"
+                            <section key={group.key} class="flex flex-col gap-2.5">
+                                {showHeader && (
+                                    <button
+                                        type="button"
+                                        onClick={() => toggleGroup(group.key)}
+                                        class="w-full flex items-center justify-between gap-3 px-3 py-2 rounded-xl bg-slate-900/70 border border-white/10 hover:border-sky-500/30 transition-colors text-left cursor-pointer"
                                     >
-                                        {wb.connected
-                                            ? t('wb_online')
-                                            : t('status_offline').charAt(0).toUpperCase() +
-                                              t('status_offline').slice(1)}
-                                    </StatusBadge>
-                                </div>
-
-                                {/* Compact Card Body */}
-                                <div class="px-3 py-2.5 flex flex-col gap-2 flex-1">
-                                    {/* Status + Live Power on one row */}
-                                    <div class="flex items-center justify-between gap-2">
-                                        <StatusBadge
-                                            variant={statusVariant}
-                                            dot
-                                            className="!text-[11px] !px-2 !py-0.5"
-                                        >
-                                            {wb.status}
-                                        </StatusBadge>
-                                        <span class="text-base font-black text-sky-400 font-mono tabular-nums">
-                                            {wb.power.toFixed(2)} kW
-                                        </span>
-                                    </div>
-
-                                    {/* User + Energy compact 2-col row */}
-                                    <div class="grid grid-cols-2 gap-2 text-xs pt-1 border-t border-slate-700/40">
-                                        <div class="min-w-0">
-                                            <span class="text-[10px] font-semibold text-slate-500 uppercase tracking-wider block">
-                                                {t('wb_active_user')}
+                                        <div class="flex items-center gap-2 min-w-0">
+                                            <i
+                                                class={`fas fa-chevron-${isCollapsed ? 'right' : 'down'} text-[11px] text-slate-400 w-3 text-center`}
+                                                aria-hidden="true"
+                                            />
+                                            <i
+                                                class="fas fa-folder-open text-xs text-sky-400 shrink-0"
+                                                aria-hidden="true"
+                                            />
+                                            <span class="text-xs sm:text-sm font-bold text-slate-100 truncate">
+                                                {group.label}
                                             </span>
-                                            <span
-                                                class="text-xs font-medium text-slate-200 font-mono truncate block"
-                                                title={wb.activeUser}
-                                            >
-                                                {wb.activeUser}
+                                            <span class="text-[11px] font-mono text-slate-400 shrink-0">
+                                                ({group.items.length})
                                             </span>
                                         </div>
-                                        <div class="text-right">
-                                            <span class="text-[10px] font-semibold text-slate-500 uppercase tracking-wider block">
-                                                {t('wb_total_energy')}
+                                        <div class="flex items-center gap-3 text-[11px] font-mono shrink-0">
+                                            <span class="text-emerald-400">
+                                                {group.onlineCount}/{group.items.length} online
                                             </span>
-                                            <span class="text-xs font-medium text-slate-200 font-mono tabular-nums">
-                                                {wb.energyImport.toFixed(1)} kWh
+                                            {group.chargingCount > 0 && (
+                                                <span class="text-amber-400">
+                                                    <i class="fas fa-bolt mr-1" aria-hidden="true" />
+                                                    {group.chargingCount}
+                                                </span>
+                                            )}
+                                            <span class="text-sky-400 font-bold tabular-nums">
+                                                {group.totalPower.toFixed(1)} kW
                                             </span>
                                         </div>
-                                    </div>
+                                    </button>
+                                )}
 
-                                    {/* Electrical telemetry + optional compact charge bar */}
-                                    <div class="flex items-center justify-between gap-2 text-[11px] text-slate-400 font-mono tabular-nums">
-                                        <span>
-                                            {wb.current.toFixed(1)} A · {wb.voltage.toFixed(0)} V ·{' '}
-                                            {wb.phases || 3}P
-                                        </span>
-                                        {wb.status === 'Charging' && (
-                                            <span class="text-amber-400 font-semibold">
-                                                {chargePct.toFixed(0)}%
-                                            </span>
-                                        )}
-                                    </div>
-                                    {wb.status === 'Charging' && (
-                                        <div class="w-full bg-slate-900 rounded-full h-1.5 overflow-hidden border border-slate-700/50">
-                                            <div
-                                                class="bg-gradient-to-r from-amber-500 to-yellow-400 h-full rounded-full transition-all duration-500"
-                                                style={{ width: `${chargePct}%` }}
-                                            ></div>
+                                {!isCollapsed &&
+                                    (viewMode === 'table' ? (
+                                        <div class="bg-slate-800/80 border border-slate-700/70 rounded-xl overflow-x-auto shadow-lg">
+                                            <table class="lv-table w-full text-xs">
+                                                <thead>
+                                                    <tr>
+                                                        <th>Wallbox</th>
+                                                        <th>Link</th>
+                                                        <th>{t('wb_status')}</th>
+                                                        <th class="text-right">{t('wb_power')}</th>
+                                                        <th class="text-right">{t('wb_total_energy')}</th>
+                                                        <th>{t('wb_curr_volt')}</th>
+                                                        <th>{t('wb_active_user')}</th>
+                                                        <th class="text-right">Actions</th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody>
+                                                    {group.items.map((wb) => {
+                                                        const isBusy = submitting !== null;
+                                                        return (
+                                                            <tr key={wb.id} class="hover:bg-white/[0.03]">
+                                                                <td class="py-2">
+                                                                    <div class="font-semibold text-slate-100 leading-tight">
+                                                                        {wb.name}
+                                                                    </div>
+                                                                    <div class="text-[11px] text-slate-400 font-mono">
+                                                                        {wb.id}
+                                                                    </div>
+                                                                </td>
+                                                                <td>
+                                                                    <StatusBadge
+                                                                        variant={wb.connected ? 'success' : 'danger'}
+                                                                        dot
+                                                                    >
+                                                                        {wb.connected
+                                                                            ? t('wb_online')
+                                                                            : t('status_offline')
+                                                                                  .charAt(0)
+                                                                                  .toUpperCase() +
+                                                                              t('status_offline').slice(1)}
+                                                                    </StatusBadge>
+                                                                </td>
+                                                                <td>
+                                                                    <StatusBadge
+                                                                        variant={getStatusVariant(wb.status)}
+                                                                        dot
+                                                                    >
+                                                                        {wb.status}
+                                                                    </StatusBadge>
+                                                                </td>
+                                                                <td class="text-right font-mono font-bold text-sky-400 tabular-nums">
+                                                                    {wb.power.toFixed(2)} kW
+                                                                </td>
+                                                                <td class="text-right font-mono text-slate-200 tabular-nums">
+                                                                    {wb.energyImport.toFixed(1)} kWh
+                                                                </td>
+                                                                <td class="font-mono text-slate-300 tabular-nums whitespace-nowrap">
+                                                                    {wb.current.toFixed(1)} A ·{' '}
+                                                                    {wb.voltage.toFixed(0)} V · {wb.phases || 3}P
+                                                                </td>
+                                                                <td class="font-mono text-slate-200 max-w-[140px] truncate">
+                                                                    {wb.activeUser}
+                                                                </td>
+                                                                <td class="text-right whitespace-nowrap">
+                                                                    <div class="inline-flex items-center gap-1.5">
+                                                                        <Button
+                                                                            variant="secondary"
+                                                                            size="sm"
+                                                                            icon="fa-key"
+                                                                            loading={
+                                                                                submitting === `${wb.id}-unlock`
+                                                                            }
+                                                                            disabled={isBusy || !wb.connected}
+                                                                            onClick={() =>
+                                                                                void handleCommand(wb.id, 'unlock')
+                                                                            }
+                                                                            className="!py-1 !px-2 text-[11px]"
+                                                                        >
+                                                                            {t('wb_unlock')}
+                                                                        </Button>
+                                                                        {wb.status === 'Charging' ? (
+                                                                            <Button
+                                                                                variant="danger"
+                                                                                size="sm"
+                                                                                icon="fa-stop"
+                                                                                loading={
+                                                                                    submitting === `${wb.id}-stop`
+                                                                                }
+                                                                                disabled={isBusy || !wb.connected}
+                                                                                onClick={() =>
+                                                                                    void handleCommand(wb.id, 'stop')
+                                                                                }
+                                                                                className="!py-1 !px-2 text-[11px]"
+                                                                            >
+                                                                                {t('wb_stop_charge')}
+                                                                            </Button>
+                                                                        ) : (
+                                                                            <Button
+                                                                                variant="secondary"
+                                                                                size="sm"
+                                                                                icon="fa-play"
+                                                                                disabled={isBusy || !wb.connected}
+                                                                                onClick={() => openStartModal(wb.id)}
+                                                                                className="!py-1 !px-2 text-[11px] border-emerald-500/30 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20"
+                                                                            >
+                                                                                {t('wb_start_charge')}
+                                                                            </Button>
+                                                                        )}
+                                                                    </div>
+                                                                </td>
+                                                            </tr>
+                                                        );
+                                                    })}
+                                                </tbody>
+                                            </table>
                                         </div>
-                                    )}
-                                </div>
-
-                                {/* Compact Card Footer (preserves .px-6.py-4.border-t button E2E selector) */}
-                                <div class="px-6 py-4 !px-3 !py-2 border-t border-slate-700/60 bg-black/15 flex items-center justify-end gap-1.5">
-                                    <Button
-                                        variant="secondary"
-                                        size="sm"
-                                        icon="fa-key"
-                                        loading={submitting === `${wb.id}-unlock`}
-                                        disabled={isBusy || !wb.connected}
-                                        onClick={() => void handleCommand(wb.id, 'unlock')}
-                                        className="!py-1.5 !px-2.5 !text-xs"
-                                    >
-                                        {t('wb_unlock')}
-                                    </Button>
-                                    {wb.status === 'Charging' ? (
-                                        <Button
-                                            variant="danger"
-                                            size="sm"
-                                            icon="fa-stop"
-                                            loading={submitting === `${wb.id}-stop`}
-                                            disabled={isBusy || !wb.connected}
-                                            onClick={() => void handleCommand(wb.id, 'stop')}
-                                            className="!py-1.5 !px-2.5 !text-xs"
-                                        >
-                                            {t('wb_stop_charge')}
-                                        </Button>
                                     ) : (
-                                        <Button
-                                            variant="secondary"
-                                            size="sm"
-                                            icon="fa-play"
-                                            disabled={isBusy || !wb.connected}
-                                            onClick={() => openStartModal(wb.id)}
-                                            className="!py-1.5 !px-2.5 !text-xs border-emerald-500/30 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20"
-                                        >
-                                            {t('wb_start_charge')}
-                                        </Button>
-                                    )}
-                                </div>
-                            </div>
+                                        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-3">
+                                            {group.items.map((wb) => {
+                                                const isBusy = submitting !== null;
+                                                const statusVariant = getStatusVariant(wb.status);
+                                                const chargePct = Math.min(100, (wb.power / 11) * 100);
+
+                                                return (
+                                                    <div
+                                                        key={wb.id}
+                                                        class="bg-slate-800 border border-slate-700/70 rounded-xl overflow-hidden flex flex-col shadow-md transition-colors duration-150 hover:border-slate-600"
+                                                    >
+                                                        {/* Compact Card Header */}
+                                                        <div class="px-3 py-2 border-b border-slate-700/70 flex justify-between items-center gap-2 bg-black/15">
+                                                            <div class="min-w-0">
+                                                                <h3
+                                                                    class="font-bold text-slate-100 text-sm leading-tight truncate"
+                                                                    title={wb.name}
+                                                                >
+                                                                    {wb.name}
+                                                                </h3>
+                                                                <p
+                                                                    class="text-[11px] text-slate-400 font-mono truncate"
+                                                                    title={wb.id}
+                                                                >
+                                                                    {wb.id}
+                                                                </p>
+                                                            </div>
+                                                            <StatusBadge
+                                                                variant={wb.connected ? 'success' : 'danger'}
+                                                                dot
+                                                                className="shrink-0 !text-[10px] !px-2 !py-0.5"
+                                                            >
+                                                                {wb.connected
+                                                                    ? t('wb_online')
+                                                                    : t('status_offline')
+                                                                          .charAt(0)
+                                                                          .toUpperCase() +
+                                                                      t('status_offline').slice(1)}
+                                                            </StatusBadge>
+                                                        </div>
+
+                                                        {/* Compact Card Body */}
+                                                        <div class="px-3 py-2.5 flex flex-col gap-2 flex-1">
+                                                            {/* Status + Live Power on one row */}
+                                                            <div class="flex items-center justify-between gap-2">
+                                                                <StatusBadge
+                                                                    variant={statusVariant}
+                                                                    dot
+                                                                    className="!text-[11px] !px-2 !py-0.5"
+                                                                >
+                                                                    {wb.status}
+                                                                </StatusBadge>
+                                                                <span class="text-base font-black text-sky-400 font-mono tabular-nums">
+                                                                    {wb.power.toFixed(2)} kW
+                                                                </span>
+                                                            </div>
+
+                                                            {/* User + Energy compact 2-col row */}
+                                                            <div class="grid grid-cols-2 gap-2 text-xs pt-1 border-t border-slate-700/40">
+                                                                <div class="min-w-0">
+                                                                    <span class="text-[10px] font-semibold text-slate-500 uppercase tracking-wider block">
+                                                                        {t('wb_active_user')}
+                                                                    </span>
+                                                                    <span
+                                                                        class="text-xs font-medium text-slate-200 font-mono truncate block"
+                                                                        title={wb.activeUser}
+                                                                    >
+                                                                        {wb.activeUser}
+                                                                    </span>
+                                                                </div>
+                                                                <div class="text-right">
+                                                                    <span class="text-[10px] font-semibold text-slate-500 uppercase tracking-wider block">
+                                                                        {t('wb_total_energy')}
+                                                                    </span>
+                                                                    <span class="text-xs font-medium text-slate-200 font-mono tabular-nums">
+                                                                        {wb.energyImport.toFixed(1)} kWh
+                                                                    </span>
+                                                                </div>
+                                                            </div>
+
+                                                            {/* Electrical telemetry + optional compact charge bar */}
+                                                            <div class="flex items-center justify-between gap-2 text-[11px] text-slate-400 font-mono tabular-nums">
+                                                                <span>
+                                                                    {wb.current.toFixed(1)} A ·{' '}
+                                                                    {wb.voltage.toFixed(0)} V · {wb.phases || 3}P
+                                                                </span>
+                                                                {wb.status === 'Charging' && (
+                                                                    <span class="text-amber-400 font-semibold">
+                                                                        {chargePct.toFixed(0)}%
+                                                                    </span>
+                                                                )}
+                                                            </div>
+                                                            {wb.status === 'Charging' && (
+                                                                <div class="w-full bg-slate-900 rounded-full h-1.5 overflow-hidden border border-slate-700/50">
+                                                                    <div
+                                                                        class="bg-gradient-to-r from-amber-500 to-yellow-400 h-full rounded-full transition-all duration-500"
+                                                                        style={{ width: `${chargePct}%` }}
+                                                                    ></div>
+                                                                </div>
+                                                            )}
+                                                        </div>
+
+                                                        {/* Compact Card Footer (preserves .px-6.py-4.border-t button E2E selector) */}
+                                                        <div class="px-6 py-4 !px-3 !py-2 border-t border-slate-700/60 bg-black/15 flex items-center justify-end gap-1.5">
+                                                            <Button
+                                                                variant="secondary"
+                                                                size="sm"
+                                                                icon="fa-key"
+                                                                loading={submitting === `${wb.id}-unlock`}
+                                                                disabled={isBusy || !wb.connected}
+                                                                onClick={() => void handleCommand(wb.id, 'unlock')}
+                                                                className="!py-1.5 !px-2.5 !text-xs"
+                                                            >
+                                                                {t('wb_unlock')}
+                                                            </Button>
+                                                            {wb.status === 'Charging' ? (
+                                                                <Button
+                                                                    variant="danger"
+                                                                    size="sm"
+                                                                    icon="fa-stop"
+                                                                    loading={submitting === `${wb.id}-stop`}
+                                                                    disabled={isBusy || !wb.connected}
+                                                                    onClick={() => void handleCommand(wb.id, 'stop')}
+                                                                    className="!py-1.5 !px-2.5 !text-xs"
+                                                                >
+                                                                    {t('wb_stop_charge')}
+                                                                </Button>
+                                                            ) : (
+                                                                <Button
+                                                                    variant="secondary"
+                                                                    size="sm"
+                                                                    icon="fa-play"
+                                                                    disabled={isBusy || !wb.connected}
+                                                                    onClick={() => openStartModal(wb.id)}
+                                                                    className="!py-1.5 !px-2.5 !text-xs border-emerald-500/30 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20"
+                                                                >
+                                                                    {t('wb_start_charge')}
+                                                                </Button>
+                                                            )}
+                                                        </div>
+                                                    </div>
+                                                );
+                                            })}
+                                        </div>
+                                    ))}
+                            </section>
                         );
                     })}
                 </div>
