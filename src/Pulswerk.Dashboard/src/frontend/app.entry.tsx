@@ -1,4 +1,5 @@
 import { render } from 'preact';
+import { lazy, Suspense } from 'preact/compat';
 import { useState, useEffect, useRef } from 'preact/hooks';
 
 // Bootstrapping legacy files
@@ -6,62 +7,49 @@ import './base';
 import './app-utils';
 import './timewindow';
 import './modals';
-import './dashboards.entry';
 
-// Imports of pages
+// Eagerly loaded primary pages
 import { FavoritesPage } from './pages/favorites';
-import { DashboardsPage } from './pages/dashboards';
 import { AssetsPage } from './pages/assets';
 import { TelemetryListPage } from './pages/telemetry';
-import { ConnectionsPage } from './pages/connections';
 import { AlarmsPage } from './pages/alarms';
 import { LogsPage } from './pages/logs';
 import { HeartbeatPage } from './pages/heartbeat';
 import { WallboxesPage } from './pages/wallboxes';
-import { BillingPage } from './pages/billing';
-import { EmsPage } from './pages/ems';
 import { useMobileHeaderAction } from './mobileHeaderAction';
-import { TelemetryCrudPage } from './pages/telemetryCrud';
+import { PageLoader } from './components/ui';
 
-// Imports of i18n
+// Code-split heavy secondary routes
+const DashboardsPage = lazy(async () => {
+    const [, mod] = await Promise.all([
+        import('./dashboards.entry'),
+        import('./pages/dashboards'),
+    ]);
+    return { default: mod.DashboardsPage };
+});
+const ConnectionsPage = lazy(() =>
+    import('./pages/connections').then(m => ({ default: m.ConnectionsPage }))
+);
+const BillingPage = lazy(() =>
+    import('./pages/billing').then(m => ({ default: m.BillingPage }))
+);
+const EmsPage = lazy(() =>
+    import('./pages/ems').then(m => ({ default: m.EmsPage }))
+);
+const TelemetryCrudPage = lazy(() =>
+    import('./pages/telemetryCrud').then(m => ({ default: m.TelemetryCrudPage }))
+);
+
+// Imports of i18n & shared auth
 import { initI18n, setLanguage, t, currentLang } from './i18n';
+import { useAuth, syncWindowAuthGlobals } from './lib/auth';
 
-interface UserIdentity {
-    user: string;
-    email: string;
-    name: string;
-    groups: string[];
-    permissions: {
-        canWriteValue: boolean;
-        canAckAlarm: boolean;
-        canEditDashboard: boolean;
-        canEditFavorites: boolean;
-        canEditConfig: boolean;
-        canAccessEms?: boolean;
-        canAccessBilling?: boolean;
-        canAccessWallbox?: boolean;
-        canAccessHistoricalData?: boolean;
-        canAccessAlarms?: boolean;
-        canAccessLogs?: boolean;
-        canAccessHeartbeat?: boolean;
-        canAccessDashboards?: boolean;
-        canAccessAssets?: boolean;
-        canAccessTelemetry?: boolean;
-        canAccessConnections?: boolean;
-    };
-    modules?: {
-        ems?: boolean;
-        billing?: boolean;
-        wallbox?: boolean;
-        historicalData?: boolean;
-        alarms?: boolean;
-        logs?: boolean;
-        heartbeat?: boolean;
-        dashboards?: boolean;
-        assets?: boolean;
-        telemetry?: boolean;
-        connections?: boolean;
-    };
+interface NavItem {
+    id: string;
+    path: string;
+    icon: string;
+    labelKey: string;
+    title?: string;
 }
 
 export function App() {
@@ -70,7 +58,7 @@ export function App() {
         initI18n();
         return currentLang;
     });
-    const [user, setUser] = useState<UserIdentity | null>(null);
+    const { identity: user, refresh: refreshUser } = useAuth();
     const [popoverOpen, setPopoverOpen] = useState(false);
     const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
     const popoverRef = useRef<HTMLDivElement>(null);
@@ -110,41 +98,25 @@ export function App() {
         return () => window.removeEventListener('popstate', handlePopState);
     }, []);
 
-    // Load user identity & key metadata
-    const loadUser = async () => {
-        try {
-            const res = await fetch('/plswk/api/user/identity');
-            if (res.ok) {
-                const data = await res.json();
-                setUser(data);
-                
-                // Inject credentials globally for compatibility with legacy JS (modals.js etc.)
-                (window as any)._currentUser = data;
-                (window as any).pwCanWriteValue = data.permissions.canWriteValue;
-                (window as any).pwCanAckAlarm = data.permissions.canAckAlarm;
-                (window as any).pwCanEditDashboard = data.permissions.canEditDashboard;
-                (window as any).pwCanEditFavorites = data.permissions.canEditFavorites;
-                (window as any).pwCanEditConfig = data.permissions.canEditConfig;
-            }
-        } catch (e) {
-            console.error("Failed to load user identity:", e);
-        }
-    };
-
+    // Sync legacy window globals whenever user identity updates
     useEffect(() => {
-        const init = async () => {
-            await loadUser();
-        };
-        init();
+        if (user) {
+            syncWindowAuthGlobals(user);
+            (window as unknown as { pwCanEditConfig?: boolean }).pwCanEditConfig = user.permissions.canEditConfig;
+        }
+    }, [user]);
 
-        // When the system config page saves module changes (same or other tab),
-        // re-fetch identity so the nav reflects the new module state immediately.
+    // When the system config page saves module changes (same or other tab),
+    // re-fetch identity so the nav reflects the new module state immediately.
+    useEffect(() => {
         const handleStorageChange = (e: StorageEvent) => {
-            if (e.key === 'pw_modules_updated') loadUser();
+            if (e.key === 'pw_modules_updated') {
+                void refreshUser();
+            }
         };
         window.addEventListener('storage', handleStorageChange);
         return () => window.removeEventListener('storage', handleStorageChange);
-    }, []);
+    }, [refreshUser]);
 
     // Close user popover when clicking outside
     useEffect(() => {
@@ -240,7 +212,7 @@ export function App() {
     const userInitials = user ? getUserInitials(user.name) : '';
     const isUserAuth = user && user.user !== 'Public';
 
-    const navItems = [
+    const navItems: NavItem[] = ([
         { id: 'home', path: '/plswk/', icon: 'fa-home', labelKey: 'nav_home', title: 'Home' },
         user?.modules?.dashboards !== false && user?.permissions?.canAccessDashboards !== false ? { id: 'dashboards', path: '/plswk/dashboards', icon: 'fa-th-large', labelKey: 'nav_dashboards', title: 'Dashboards' } : null,
         user?.modules?.assets !== false && user?.permissions?.canAccessAssets !== false ? { id: 'assets', path: '/plswk/assets', icon: 'fa-sitemap', labelKey: 'nav_assets', title: 'Assets' } : null,
@@ -253,7 +225,7 @@ export function App() {
         user?.modules?.alarms !== false && user?.permissions?.canAccessAlarms !== false ? { id: 'alarms', path: '/plswk/alarms', icon: 'fa-bell', labelKey: 'nav_alarms', title: 'Alarms' } : null,
         user?.modules?.logs !== false && user?.permissions?.canAccessLogs !== false ? { id: 'logs', path: '/plswk/logs', icon: 'fa-terminal', labelKey: 'nav_logs', title: 'Logs' } : null,
         user?.modules?.heartbeat !== false && user?.permissions?.canAccessHeartbeat !== false ? { id: 'heartbeat', path: '/plswk/heartbeat', icon: 'fa-heartbeat', labelKey: 'nav_heartbeat', title: 'Heartbeat' } : null
-    ].filter(Boolean) as any[];
+    ] as (NavItem | null)[]).filter((item): item is NavItem => item !== null);
 
     // Determine current navigation tab for active highlighting
     const getActiveNavId = () => {
@@ -483,13 +455,15 @@ export function App() {
                 </header>
 
                 <div class="w-full">
-                    {pageComponent}
+                    <Suspense fallback={<PageLoader label={t('loading')} />}>
+                        {pageComponent}
+                    </Suspense>
                 </div>
             </main>
 
             {/* Mobile Bottom Navigation Bar */}
             <nav class="md:hidden fixed bottom-0 inset-x-0 h-16 bg-slate-900/95 backdrop-blur-xl border-t border-slate-800 z-40 flex items-center justify-around px-2 pb-safe" data-testid="bottom-nav">
-                {[
+                {([
                     { id: 'home', path: '/plswk/', icon: 'fa-home', labelKey: 'nav_home' },
                     user?.modules?.wallbox !== false && user?.permissions?.canAccessWallbox !== false
                         ? { id: 'wallboxes', path: '/plswk/wallboxes', icon: 'fa-charging-station', labelKey: 'nav_wallboxes' }
@@ -503,7 +477,7 @@ export function App() {
                     user?.modules?.alarms !== false && user?.permissions?.canAccessAlarms !== false
                         ? { id: 'alarms', path: '/plswk/alarms', icon: 'fa-bell', labelKey: 'nav_alarms' }
                         : null
-                ].filter(Boolean).map((item: any) => {
+                ] as (NavItem | null)[]).filter((item): item is NavItem => item !== null).map((item) => {
                     const isActive = activeNavId === item.id;
                     return (
                         <a 

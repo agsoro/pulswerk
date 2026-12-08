@@ -1,24 +1,79 @@
 {
-  "_modals.chunk.js": {
-    "file": "js/modals.chunk.js",
-    "name": "modals"
+  "_core.chunk.js": {
+    "file": "js/core.chunk.js",
+    "name": "core",
+    "imports": [
+      "src/frontend/app.entry.tsx"
+    ]
   },
   "src/frontend/app.entry.tsx": {
     "file": "js/app.bundle.js",
     "name": "app",
     "src": "src/frontend/app.entry.tsx",
     "isEntry": true,
-    "imports": [
-      "_modals.chunk.js"
+    "dynamicImports": [
+      "src/frontend/dashboards.entry.ts",
+      "src/frontend/pages/dashboards.tsx",
+      "src/frontend/pages/connections.tsx",
+      "src/frontend/pages/billing.tsx",
+      "src/frontend/pages/ems.tsx",
+      "src/frontend/pages/telemetryCrud.tsx"
     ]
   },
-  "src/frontend/layout.entry.ts": {
-    "file": "js/layout.bundle.js",
-    "name": "layout",
-    "src": "src/frontend/layout.entry.ts",
-    "isEntry": true,
+  "src/frontend/dashboards.entry.ts": {
+    "file": "js/dashboards.entry.chunk.js",
+    "name": "dashboards.entry",
+    "src": "src/frontend/dashboards.entry.ts",
+    "isDynamicEntry": true,
     "imports": [
-      "_modals.chunk.js"
+      "_core.chunk.js",
+      "src/frontend/app.entry.tsx"
+    ]
+  },
+  "src/frontend/pages/billing.tsx": {
+    "file": "js/billing.chunk.js",
+    "name": "billing",
+    "src": "src/frontend/pages/billing.tsx",
+    "isDynamicEntry": true,
+    "imports": [
+      "src/frontend/app.entry.tsx"
+    ]
+  },
+  "src/frontend/pages/connections.tsx": {
+    "file": "js/connections.chunk.js",
+    "name": "connections",
+    "src": "src/frontend/pages/connections.tsx",
+    "isDynamicEntry": true,
+    "imports": [
+      "src/frontend/app.entry.tsx"
+    ]
+  },
+  "src/frontend/pages/dashboards.tsx": {
+    "file": "js/dashboards.chunk.js",
+    "name": "dashboards",
+    "src": "src/frontend/pages/dashboards.tsx",
+    "isDynamicEntry": true,
+    "imports": [
+      "src/frontend/app.entry.tsx",
+      "_core.chunk.js"
+    ]
+  },
+  "src/frontend/pages/ems.tsx": {
+    "file": "js/ems.chunk.js",
+    "name": "ems",
+    "src": "src/frontend/pages/ems.tsx",
+    "isDynamicEntry": true,
+    "imports": [
+      "src/frontend/app.entry.tsx"
+    ]
+  },
+  "src/frontend/pages/telemetryCrud.tsx": {
+    "file": "js/telemetryCrud.chunk.js",
+    "name": "telemetryCrud",
+    "src": "src/frontend/pages/telemetryCrud.tsx",
+    "isDynamicEntry": true,
+    "imports": [
+      "src/frontend/app.entry.tsx"
     ]
   }
 }

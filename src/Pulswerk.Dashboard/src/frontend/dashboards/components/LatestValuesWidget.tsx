@@ -1,16 +1,18 @@
 // Preact imports handled by jsxImportSource
 import { useState, useEffect } from 'preact/hooks';
 import { DashboardService } from '../api';
-import { COLORS } from '../core';
+import { COLORS, hexToRgba } from '../core';
+import type { LatestValuesMap, TelemetryKeyMeta } from '../types';
 
-interface LatestValuesWidgetProps {
+export interface LatestValuesWidgetProps {
     keys: string[];
-    allKeysMeta: any[];
+    allKeysMeta: TelemetryKeyMeta[];
 }
 
-export function MiniSpark({ val, color }: { val: number, color: string }) {
-    const hSize = 16, w = 32;
-    const barWidth = Math.min(w, Math.max(4, w * Math.abs(val % 100) / 100));
+export function MiniSpark({ val, color }: { val: number; color: string }) {
+    const hSize = 16;
+    const w = 32;
+    const barWidth = Math.min(w, Math.max(4, (w * Math.abs(val % 100)) / 100));
     return (
         <svg width={w} height={hSize} style={{ verticalAlign: 'middle' }}>
             <rect x="0" y={hSize / 4} width={w} height={hSize / 2} rx="2" fill={hexToRgba(color, 0.15)} />
@@ -19,27 +21,26 @@ export function MiniSpark({ val, color }: { val: number, color: string }) {
     );
 }
 
-function hexToRgba(hex: string, a: number): string { 
-    const r = parseInt(hex.slice(1, 3), 16), g = parseInt(hex.slice(3, 5), 16), b = parseInt(hex.slice(5, 7), 16); 
-    return `rgba(${r},${g},${b},${a})`; 
+function formatTelemetryDisplay(val: string, type?: string): string {
+    return window.PulswerkValue?.formatDisplay(val, type || '') || val;
 }
 
 export function LatestValuesWidget({ keys, allKeysMeta }: LatestValuesWidgetProps) {
-    const [data, setData] = useState<any>({});
+    const [data, setData] = useState<LatestValuesMap>({});
 
-    const fetchData = async () => {
+    const fetchData = async (): Promise<void> => {
         if (!keys.length) return;
         try {
             const result = await DashboardService.fetchLatestValues(keys);
-            setData(result);
-            
+            setData(result ?? {});
+
             // Legacy interop to update the history modal live value
             keys.forEach(key => {
                 const val = result?.[key] || '---';
-                const meta = allKeysMeta.find(k => k.key === key) || {};
-                const displayVal = (window as any).PulswerkValue?.formatDisplay(val, meta.type) || val;
-                if ((window as any).updateHistoryLiveValue) {
-                    (window as any).updateHistoryLiveValue(key, displayVal);
+                const meta = allKeysMeta.find(k => k.key === key);
+                const displayVal = formatTelemetryDisplay(val, meta?.type);
+                if (typeof window.updateHistoryLiveValue === 'function') {
+                    window.updateHistoryLiveValue(key, displayVal);
                 }
             });
         } catch (e) {
@@ -50,19 +51,19 @@ export function LatestValuesWidget({ keys, allKeysMeta }: LatestValuesWidgetProp
     useEffect(() => {
         fetchData();
         const unsubscribe = DashboardService.listenToLiveUpdates(keys, (newData) => {
-            setData((prev: any) => {
-                const next = { ...prev };
+            setData((prev) => {
+                const next: LatestValuesMap = { ...prev };
                 let changed = false;
                 for (const key of keys) {
                     if (newData[key] !== undefined) {
                         next[key] = newData[key];
                         changed = true;
-                        
+
                         // Legacy interop
-                        const meta = allKeysMeta.find(k => k.key === key) || {};
-                        const displayVal = (window as any).PulswerkValue?.formatDisplay(newData[key], meta.type) || newData[key];
-                        if ((window as any).updateHistoryLiveValue) {
-                            (window as any).updateHistoryLiveValue(key, displayVal);
+                        const meta = allKeysMeta.find(k => k.key === key);
+                        const displayVal = formatTelemetryDisplay(newData[key], meta?.type);
+                        if (typeof window.updateHistoryLiveValue === 'function') {
+                            window.updateHistoryLiveValue(key, displayVal);
                         }
                     }
                 }
@@ -80,7 +81,10 @@ export function LatestValuesWidget({ keys, allKeysMeta }: LatestValuesWidgetProp
         );
     }
 
-    const keyMetaMap = allKeysMeta.reduce((m: any, k: any) => { m[k.key] = k; return m; }, {});
+    const keyMetaMap = allKeysMeta.reduce<Record<string, TelemetryKeyMeta>>((m, k) => {
+        m[k.key] = k;
+        return m;
+    }, {});
 
     return (
         <div style={{ overflow: 'auto', height: '100%' }}>
@@ -96,22 +100,26 @@ export function LatestValuesWidget({ keys, allKeysMeta }: LatestValuesWidgetProp
                     {keys.map((key, i) => {
                         const val = data[key];
                         const displayVal = val !== undefined && val !== null ? val : '---';
-                        const meta = keyMetaMap[key] || {};
+                        const meta = keyMetaMap[key];
                         const color = COLORS[i % COLORS.length];
-                        const formattedVal = (window as any).PulswerkValue?.formatDisplay(displayVal, meta.type) || displayVal;
-                        
+                        const formattedVal = formatTelemetryDisplay(displayVal, meta?.type);
+
                         const numVal = parseFloat(val);
                         const isNum = !isNaN(numVal);
 
                         return (
-                            <tr key={key} class="cursor-pointer" onClick={() => (window as any).openTelemetryDetails(key)}>
+                            <tr
+                                key={key}
+                                class="cursor-pointer"
+                                onClick={() => window.openTelemetryDetails?.(key)}
+                            >
                                 <td>
                                     <span style={{ display: 'inline-block', width: '8px', height: '8px', borderRadius: '50%', background: color, marginRight: '0.5rem' }}></span>
-                                    {(window as any).friendlyName ? (window as any).friendlyName(key) : key}
+                                    {typeof window.friendlyName === 'function' ? window.friendlyName(key) : key}
                                 </td>
                                 <td>
                                     <span class="lv-value" data-key={key}>{formattedVal}</span>
-                                    <span class="lv-units">{meta.units || ''}</span>
+                                    <span class="lv-units">{meta?.units || ''}</span>
                                 </td>
                                 <td>
                                     {isNum && <MiniSpark val={numVal} color={color} />}

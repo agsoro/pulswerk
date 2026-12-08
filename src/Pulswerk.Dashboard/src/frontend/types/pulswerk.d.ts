@@ -13,10 +13,13 @@ interface ITimeWindowConfig {
 }
 
 interface IAnimationRule {
-    telemetryKey: string;
-    elementId: string;
-    formula: string;
-    styles: string[];
+    telemetryKey?: string;
+    telemetryKeys?: string[];
+    elementId?: string;
+    formula?: string;
+    condition?: string;
+    styles?: string[];
+    [key: string]: unknown;
 }
 
 interface IWidgetConfig {
@@ -53,7 +56,7 @@ interface IWidget {
     y: number;
     w: number;
     h: number;
-    config: IWidgetConfig;
+    config?: IWidgetConfig;
 }
 
 interface IDashboard {
@@ -97,6 +100,20 @@ interface IUserPermissions {
     canAccessConnections?: boolean;
 }
 
+interface IEnabledModules {
+    ems: boolean;
+    billing: boolean;
+    wallbox: boolean;
+    historicalData: boolean;
+    alarms: boolean;
+    logs: boolean;
+    heartbeat: boolean;
+    dashboards: boolean;
+    assets: boolean;
+    telemetry: boolean;
+    connections: boolean;
+}
+
 interface IUserIdentity {
     authenticated: boolean;
     /** Normalised from the API's `username` field. */
@@ -106,6 +123,7 @@ interface IUserIdentity {
     groups?: string[];
     isDefault?: boolean;
     permissions: IUserPermissions;
+    modules?: IEnabledModules;
 }
 
 interface ITimeWindowSelector {
@@ -330,6 +348,8 @@ interface Window {
     pwCanEditDashboard?: boolean;
     pwCanEditFavorites?: boolean;
     _currentUser?: IUserIdentity | null;
+    pwToast?: (message: string, type?: 'success' | 'error') => void;
+    pwConfirm?: (message: string, title?: string) => Promise<boolean>;
     pw_fav?: any;
     openKeySelector?: () => void;
     closeKeySelector?: (e?: Event) => void;

@@ -1,5 +1,7 @@
-import { useState, useEffect, useRef } from 'preact/hooks';
+import { useState, useEffect, useRef, useCallback } from 'preact/hooks';
 import { t } from '../i18n';
+import { apiDelete, apiGet, apiPost, confirmAction, notify } from '../lib';
+import { Button, Card, EmptyState, ErrorState, FormField, PageLoader } from '../components/ui';
 
 interface TelemetryKeyDto {
     key: string;
@@ -13,15 +15,22 @@ interface DataPoint {
     valueStr: string | null;
 }
 
+interface ParsedCsvPoint {
+    ts: number;
+    value: number | string;
+}
+
 export function TelemetryCrudPage({ initialKey }: { initialKey?: string | null } = {}) {
     const [keys, setKeys] = useState<TelemetryKeyDto[]>([]);
+    const [keysLoading, setKeysLoading] = useState<boolean>(true);
+    const [keysError, setKeysError] = useState<string | null>(null);
     const [selectedKey, setSelectedKey] = useState<string>(initialKey || '');
     const [searchQuery, setSearchQuery] = useState<string>('');
-    
+
     // Querying state
     const [startQueryDate, setStartQueryDate] = useState<string>(() => {
         const d = new Date();
-        d.setDate(d.getDate() - 7); // Default 7 days ago
+        d.setDate(d.getDate() - 7);
         return d.toISOString().slice(0, 16);
     });
     const [endQueryDate, setEndQueryDate] = useState<string>(() => {
@@ -33,9 +42,12 @@ export function TelemetryCrudPage({ initialKey }: { initialKey?: string | null }
     const [queryError, setQueryError] = useState<string>('');
 
     // Manual insert state
-    const [manualDate, setManualDate] = useState<string>(() => new Date().toISOString().slice(0, 16));
+    const [manualDate, setManualDate] = useState<string>(() =>
+        new Date().toISOString().slice(0, 16)
+    );
     const [manualValue, setManualValue] = useState<string>('');
     const [manualIsString, setManualIsString] = useState<boolean>(false);
+    const [isInserting, setIsInserting] = useState<boolean>(false);
     const [insertSuccess, setInsertSuccess] = useState<string>('');
     const [insertError, setInsertError] = useState<string>('');
 
@@ -45,13 +57,16 @@ export function TelemetryCrudPage({ initialKey }: { initialKey?: string | null }
         d.setDate(d.getDate() - 30);
         return d.toISOString().slice(0, 16);
     });
-    const [deleteEndDate, setDeleteEndDate] = useState<string>(() => new Date().toISOString().slice(0, 16));
+    const [deleteEndDate, setDeleteEndDate] = useState<string>(() =>
+        new Date().toISOString().slice(0, 16)
+    );
+    const [isDeletingRange, setIsDeletingRange] = useState<boolean>(false);
     const [deleteSuccess, setDeleteSuccess] = useState<string>('');
     const [deleteError, setDeleteError] = useState<string>('');
 
     // CSV Import state
     const [csvFile, setCsvFile] = useState<File | null>(null);
-    const [parsedPoints, setParsedPoints] = useState<{ ts: number; value: any }[]>([]);
+    const [parsedPoints, setParsedPoints] = useState<ParsedCsvPoint[]>([]);
     const [csvError, setCsvError] = useState<string>('');
     const [csvSuccess, setCsvSuccess] = useState<string>('');
     const [isUploading, setIsUploading] = useState<boolean>(false);
@@ -65,39 +80,45 @@ export function TelemetryCrudPage({ initialKey }: { initialKey?: string | null }
 
     const fileInputRef = useRef<HTMLInputElement>(null);
 
-    // Fetch telemetry keys on mount
-    useEffect(() => {
-        const fetchKeys = async () => {
-            try {
-                const res = await fetch('/plswk/api/telemetry-keys');
-                if (res.ok) {
-                    const data = await res.json();
-                    setKeys(data);
-                    // Prefer a deep-linked key (?key=...) if it exists in the list,
-                    // otherwise fall back to the first available key.
-                    const wanted = initialKey && data.some((k: TelemetryKeyDto) => k.key === initialKey)
-                        ? initialKey
-                        : (data.length > 0 ? data[0].key : '');
-                    if (wanted) {
-                        setSelectedKey(wanted);
-                    }
-                }
-            } catch (e) {
-                console.error("Failed to load telemetry keys", e);
+    const fetchKeys = useCallback(async () => {
+        setKeysLoading(true);
+        setKeysError(null);
+        try {
+            const data = await apiGet<TelemetryKeyDto[]>('/plswk/api/telemetry-keys');
+            const list = Array.isArray(data) ? data : [];
+            setKeys(list);
+            const wanted =
+                initialKey && list.some((k) => k.key === initialKey)
+                    ? initialKey
+                    : list.length > 0
+                      ? list[0].key
+                      : '';
+            if (wanted) {
+                setSelectedKey(wanted);
             }
-        };
-        fetchKeys();
-    }, []);
+        } catch (err) {
+            const message = err instanceof Error ? err.message : 'Failed to load telemetry keys';
+            console.error('Failed to load telemetry keys', err);
+            setKeysError(message);
+        } finally {
+            setKeysLoading(false);
+        }
+    }, [initialKey]);
+
+    useEffect(() => {
+        void fetchKeys();
+    }, [fetchKeys]);
 
     // Filter telemetry keys based on query
-    const filteredKeys = keys.filter(k => 
-        k.key.toLowerCase().includes(searchQuery.toLowerCase()) || 
-        k.path.toLowerCase().includes(searchQuery.toLowerCase())
+    const filteredKeys = keys.filter(
+        (k) =>
+            k.key.toLowerCase().includes(searchQuery.toLowerCase()) ||
+            k.path.toLowerCase().includes(searchQuery.toLowerCase())
     );
 
     // Keep selected key updated if list filters and selected key is no longer in filtered list
     useEffect(() => {
-        if (filteredKeys.length > 0 && !filteredKeys.some(k => k.key === selectedKey)) {
+        if (filteredKeys.length > 0 && !filteredKeys.some((k) => k.key === selectedKey)) {
             setSelectedKey(filteredKeys[0].key);
         }
     }, [searchQuery, keys]);
@@ -114,15 +135,17 @@ export function TelemetryCrudPage({ initialKey }: { initialKey?: string | null }
         try {
             const startMs = new Date(startQueryDate).getTime();
             const endMs = new Date(endQueryDate).getTime();
-            const res = await fetch(`/plswk/api/telemetry/data?key=${encodeURIComponent(selectedKey)}&startTs=${startMs}&endTs=${endMs}&limit=${queryLimit}`);
-            if (res.ok) {
-                const data = await res.json();
-                setQueriedData(data);
-            } else {
-                setQueryError(`Server returned status: ${res.statusText}`);
-            }
-        } catch (e: any) {
-            setQueryError(e.message || "Failed to query historical data");
+            const data = await apiGet<DataPoint[]>('/plswk/api/telemetry/data', {
+                params: {
+                    key: selectedKey,
+                    startTs: startMs,
+                    endTs: endMs,
+                    limit: queryLimit,
+                },
+            });
+            setQueriedData(Array.isArray(data) ? data : []);
+        } catch (err) {
+            setQueryError(err instanceof Error ? err.message : 'Failed to query historical data');
         } finally {
             setIsQuerying(false);
         }
@@ -143,12 +166,12 @@ export function TelemetryCrudPage({ initialKey }: { initialKey?: string | null }
             return;
         }
 
+        setIsInserting(true);
         try {
             const tsMs = new Date(manualDate).getTime();
-            let valueToSend: any = manualValue;
+            let valueToSend: number | string = manualValue;
 
             if (!manualIsString) {
-                // Support comma separator manually entered
                 let normalizedVal = manualValue.trim();
                 if (normalizedVal.includes(',') && !normalizedVal.includes('.')) {
                     normalizedVal = normalizedVal.replace(',', '.');
@@ -161,26 +184,24 @@ export function TelemetryCrudPage({ initialKey }: { initialKey?: string | null }
                 valueToSend = num;
             }
 
-            const res = await fetch('/plswk/api/telemetry/data', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    key: selectedKey,
-                    ts: tsMs,
-                    value: valueToSend
-                })
+            await apiPost('/plswk/api/telemetry/data', {
+                key: selectedKey,
+                ts: tsMs,
+                value: valueToSend,
             });
 
-            if (res.ok) {
-                setInsertSuccess(t('crud_msg_insert_success') || 'Data point inserted successfully!');
-                setManualValue('');
-                handleQuery(); // Refresh list
-            } else {
-                const errText = await res.text();
-                setInsertError(errText || 'Failed to insert data point.');
-            }
-        } catch (e: any) {
-            setInsertError(e.message || 'Error communicating with server.');
+            const msg = t('crud_msg_insert_success') || 'Data point inserted successfully!';
+            setInsertSuccess(msg);
+            notify.success(msg);
+            setManualValue('');
+            void handleQuery();
+        } catch (err) {
+            const message =
+                err instanceof Error ? err.message : 'Error communicating with server.';
+            setInsertError(message);
+            notify.error(message);
+        } finally {
+            setIsInserting(false);
         }
     };
 
@@ -197,48 +218,67 @@ export function TelemetryCrudPage({ initialKey }: { initialKey?: string | null }
         const startMs = new Date(deleteStartDate).getTime();
         const endMs = new Date(deleteEndDate).getTime();
 
-        const template = t('crud_confirm_delete_range') || 'Are you sure you want to delete data points for {key} from {start} to {end}?';
+        const template =
+            t('crud_confirm_delete_range') ||
+            'Are you sure you want to delete data points for {key} from {start} to {end}?';
         const confirmMsg = template
             .replace('{key}', selectedKey)
             .replace('{start}', deleteStartDate)
             .replace('{end}', deleteEndDate);
 
-        if (!confirm(confirmMsg)) return;
+        const confirmed = await confirmAction(
+            confirmMsg,
+            t('crud_delete_range') || 'Delete Range'
+        );
+        if (!confirmed) return;
 
+        setIsDeletingRange(true);
         try {
-            const res = await fetch(`/plswk/api/telemetry/data?key=${encodeURIComponent(selectedKey)}&startTs=${startMs}&endTs=${endMs}`, {
-                method: 'DELETE'
+            await apiDelete('/plswk/api/telemetry/data', {
+                params: {
+                    key: selectedKey,
+                    startTs: startMs,
+                    endTs: endMs,
+                },
             });
 
-            if (res.ok) {
-                setDeleteSuccess(t('crud_msg_delete_success') || 'Range deleted successfully!');
-                handleQuery(); // Refresh list
-            } else {
-                const errText = await res.text();
-                setDeleteError(errText || 'Failed to delete range.');
-            }
-        } catch (e: any) {
-            setDeleteError(e.message || 'Error communicating with server.');
+            const msg = t('crud_msg_delete_success') || 'Range deleted successfully!';
+            setDeleteSuccess(msg);
+            notify.success(msg);
+            void handleQuery();
+        } catch (err) {
+            const message =
+                err instanceof Error ? err.message : 'Error communicating with server.';
+            setDeleteError(message);
+            notify.error(message);
+        } finally {
+            setIsDeletingRange(false);
         }
     };
 
     // Delete single point from list table
     const handleDeleteSingle = async (ts: number) => {
-        if (!confirm(t('crud_confirm_delete_point') || 'Delete this data point?')) return;
+        const confirmed = await confirmAction(
+            t('crud_confirm_delete_point') || 'Delete this data point?',
+            'Delete Data Point'
+        );
+        if (!confirmed) return;
 
         try {
-            const res = await fetch(`/plswk/api/telemetry/data?key=${encodeURIComponent(selectedKey)}&startTs=${ts}&endTs=${ts}`, {
-                method: 'DELETE'
+            await apiDelete('/plswk/api/telemetry/data', {
+                params: {
+                    key: selectedKey,
+                    startTs: ts,
+                    endTs: ts,
+                },
             });
-
-            if (res.ok) {
-                handleQuery(); // Refresh list
-            } else {
-                alert('Failed to delete data point.');
-            }
-        } catch (e) {
-            console.error(e);
-            alert('Error deleting data point.');
+            notify.success('Data point deleted.');
+            void handleQuery();
+        } catch (err) {
+            const message =
+                err instanceof Error ? err.message : 'Error deleting data point.';
+            console.error(err);
+            notify.error(message);
         }
     };
 
@@ -247,37 +287,38 @@ export function TelemetryCrudPage({ initialKey }: { initialKey?: string | null }
         setCsvError('');
         setCsvSuccess('');
         try {
-            const lines = text.split(/\r?\n/).map(line => line.trim()).filter(line => line.length > 0);
+            const lines = text
+                .split(/\r?\n/)
+                .map((line) => line.trim())
+                .filter((line) => line.length > 0);
             if (lines.length === 0) {
                 setCsvError(t('crud_err_empty_csv') || 'CSV content is empty.');
                 return;
             }
 
-            // Split all lines by comma or semicolon
             const separator = text.includes(';') ? ';' : ',';
-            const parsedRows = lines.map(line => {
-                // simple CSV column extraction (does not support nested commas in quotes, which is fine for normal telemetry CSVs)
-                return line.split(separator).map(col => {
-                    col = col.trim();
-                    if (col.startsWith('"') && col.endsWith('"')) {
-                        col = col.slice(1, -1);
+            const parsedRows = lines.map((line) =>
+                line.split(separator).map((col) => {
+                    let cleaned = col.trim();
+                    if (cleaned.startsWith('"') && cleaned.endsWith('"')) {
+                        cleaned = cleaned.slice(1, -1);
                     }
-                    return col;
-                });
-            });
+                    return cleaned;
+                })
+            );
 
             setRawRows(parsedRows);
 
             if (hasHeader) {
                 setColumns(parsedRows[0]);
             } else {
-                const maxCols = Math.max(...parsedRows.map(r => r.length));
-                const cols = [];
+                const maxCols = Math.max(...parsedRows.map((r) => r.length));
+                const cols: string[] = [];
                 for (let i = 0; i < maxCols; i++) cols.push(`Column ${i + 1}`);
                 setColumns(cols);
             }
-        } catch (e: any) {
-            setCsvError(e.message || 'Failed to parse CSV file.');
+        } catch (err) {
+            setCsvError(err instanceof Error ? err.message : 'Failed to parse CSV file.');
         }
     };
 
@@ -286,7 +327,7 @@ export function TelemetryCrudPage({ initialKey }: { initialKey?: string | null }
         if (rawRows.length === 0) return;
 
         const dataRows = hasHeader ? rawRows.slice(1) : rawRows;
-        const pts: { ts: number; value: any }[] = [];
+        const pts: ParsedCsvPoint[] = [];
         let parseFailures = 0;
 
         for (let i = 0; i < dataRows.length; i++) {
@@ -296,36 +337,23 @@ export function TelemetryCrudPage({ initialKey }: { initialKey?: string | null }
             const rawTs = row[tsColumnIdx];
             const rawVal = row[valColumnIdx];
 
-            // Parse timestamp
             let tsMs = 0;
             if (/^\d+$/.test(rawTs)) {
-                // If it is pure integer, check length
                 const parsedInt = parseInt(rawTs, 10);
-                if (rawTs.length === 10) {
-                    tsMs = parsedInt * 1000; // UNIX seconds
-                } else {
-                    tsMs = parsedInt; // UNIX milliseconds or default
-                }
+                tsMs = rawTs.length === 10 ? parsedInt * 1000 : parsedInt;
             } else {
-                // Try parsing standard datetime string
-                const parsedDate = new Date(rawTs);
-                tsMs = parsedDate.getTime();
+                tsMs = new Date(rawTs).getTime();
             }
 
-            // Parse value (handling locality: comma vs dot decimal points)
-            let valObj: any = rawVal;
+            let valObj: number | string = rawVal;
             let valNormalized = rawVal.trim();
-            
+
             if (valNormalized.includes(',') && !valNormalized.includes('.')) {
-                // E.g. "23,5" or "123,45" -> replace comma with dot
                 valNormalized = valNormalized.replace(',', '.');
             } else if (valNormalized.includes(',') && valNormalized.includes('.')) {
-                // If it contains both (e.g. "1,234.56" or "1.234,56")
                 if (valNormalized.indexOf(',') > valNormalized.indexOf('.')) {
-                    // "1.234,56" -> European style, remove dot, replace comma with dot
                     valNormalized = valNormalized.replace(/\./g, '').replace(',', '.');
                 } else {
-                    // "1,234.56" -> US style, remove comma
                     valNormalized = valNormalized.replace(/,/g, '');
                 }
             }
@@ -349,9 +377,14 @@ export function TelemetryCrudPage({ initialKey }: { initialKey?: string | null }
         setParsedPoints(pts);
 
         if (pts.length === 0) {
-            setCsvError(t('crud_err_no_valid_rows') || 'Could not parse any valid timestamp/value pairs.');
+            setCsvError(
+                t('crud_err_no_valid_rows') ||
+                    'Could not parse any valid timestamp/value pairs.'
+            );
         } else if (parseFailures > 0) {
-            const template = t('crud_msg_parsed_with_warnings') || 'Parsed {parsed} rows ({failed} skipped due to invalid formats).';
+            const template =
+                t('crud_msg_parsed_with_warnings') ||
+                'Parsed {parsed} rows ({failed} skipped due to invalid formats).';
             const msg = template
                 .replace('{parsed}', pts.length.toString())
                 .replace('{failed}', parseFailures.toString());
@@ -363,7 +396,6 @@ export function TelemetryCrudPage({ initialKey }: { initialKey?: string | null }
         }
     }, [rawRows, hasHeader, tsColumnIdx, valColumnIdx]);
 
-    // Handle CSV file selection
     const handleFileChange = (e: Event) => {
         const input = e.target as HTMLInputElement;
         if (input.files && input.files[0]) {
@@ -402,209 +434,251 @@ export function TelemetryCrudPage({ initialKey }: { initialKey?: string | null }
         for (let i = 0; i < total; i += chunkSize) {
             const chunk = parsedPoints.slice(i, i + chunkSize);
             try {
-                const res = await fetch('/plswk/api/telemetry/data/batch', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        key: selectedKey,
-                        points: chunk
-                    })
+                await apiPost('/plswk/api/telemetry/data/batch', {
+                    key: selectedKey,
+                    points: chunk,
                 });
 
-                if (res.ok) {
-                    successCount += chunk.length;
-                    setUploadCount(successCount);
-                    setUploadProgress(Math.round((successCount / total) * 100));
-                } else {
-                    const errMsg = await res.text();
-                    throw new Error(errMsg || `Chunk failed with status ${res.status}`);
-                }
-            } catch (e: any) {
-                const template = t('crud_err_upload_failed') || 'Upload failed at row {success} of {total}.';
+                successCount += chunk.length;
+                setUploadCount(successCount);
+                setUploadProgress(Math.round((successCount / total) * 100));
+            } catch (err) {
+                const errMsg = err instanceof Error ? err.message : 'Chunk upload failed';
+                const template =
+                    t('crud_err_upload_failed') || 'Upload failed at row {success} of {total}.';
                 const msg = template
                     .replace('{success}', successCount.toString())
                     .replace('{total}', total.toString());
-                setCsvError(`${msg} Error: ${e.message}`);
+                const fullMsg = `${msg} Error: ${errMsg}`;
+                setCsvError(fullMsg);
+                notify.error(fullMsg);
                 setIsUploading(false);
-                handleQuery(); // Refresh queried table
+                void handleQuery();
                 return;
             }
         }
 
-        const template = t('crud_msg_upload_complete') || 'Import completed! Successfully uploaded {count} data points.';
+        const template =
+            t('crud_msg_upload_complete') ||
+            'Import completed! Successfully uploaded {count} data points.';
         const msg = template.replace('{count}', successCount.toString());
         setCsvSuccess(msg);
+        notify.success(msg);
         setIsUploading(false);
         setCsvFile(null);
         setParsedPoints([]);
         setRawRows([]);
         if (fileInputRef.current) fileInputRef.current.value = '';
-        handleQuery(); // Refresh queried table
+        void handleQuery();
     };
 
-    const formatDate = (ts: number): string => {
-        const d = new Date(ts);
-        return d.toLocaleString();
-    };
+    const formatDateTime = (ts: number): string => new Date(ts).toLocaleString();
+
+    if (keysLoading) {
+        return <PageLoader label={t('loading')} />;
+    }
+
+    if (keysError && keys.length === 0) {
+        return <ErrorState message={keysError} onRetry={() => void fetchKeys()} />;
+    }
 
     return (
         <div class="flex flex-col gap-6 w-full page-enter">
             {/* Header section with telemetry key selector */}
-            <div class="glass p-6 rounded-2xl border border-white/5 flex flex-col md:flex-row gap-6 items-end">
-                <div class="flex-1 w-full flex flex-col gap-2">
-                    <label class="text-xs font-semibold text-slate-400 uppercase tracking-wider">{t('crud_select_telemetry_key') || 'Select Telemetry Key'}</label>
-                    <div class="relative w-full">
-                        <select 
-                            class="form-select w-full"
-                            value={selectedKey}
-                            onChange={(e) => setSelectedKey((e.target as HTMLSelectElement).value)}
-                        >
-                            {filteredKeys.map(k => (
-                                <option key={k.key} value={k.key}>{k.path} ({k.key})</option>
-                            ))}
-                        </select>
-                    </div>
-                </div>
+            <Card padding="lg" className="rounded-2xl border-white/5 flex flex-col md:flex-row gap-6 items-end">
+                <FormField
+                    label={t('crud_select_telemetry_key') || 'Select Telemetry Key'}
+                    className="flex-1 w-full"
+                >
+                    <select
+                        class="form-select w-full"
+                        value={selectedKey}
+                        onChange={(e) => setSelectedKey((e.target as HTMLSelectElement).value)}
+                    >
+                        {filteredKeys.map((k) => (
+                            <option key={k.key} value={k.key}>
+                                {k.path} ({k.key})
+                            </option>
+                        ))}
+                    </select>
+                </FormField>
 
-                <div class="w-full md:w-80 flex flex-col gap-2">
-                    <label class="text-xs font-semibold text-slate-400 uppercase tracking-wider">{t('crud_filter_keys') || 'Search Keys'}</label>
-                    <input 
-                        type="text" 
+                <FormField
+                    label={t('crud_filter_keys') || 'Search Keys'}
+                    className="w-full md:w-80"
+                >
+                    <input
+                        type="text"
                         class="form-input"
                         placeholder="Search key or path..."
                         value={searchQuery}
                         onInput={(e) => setSearchQuery((e.target as HTMLInputElement).value)}
                     />
-                </div>
-            </div>
+                </FormField>
+            </Card>
 
             <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-                
                 {/* Left side actions: Manual Insertion & Range Deletion */}
                 <div class="lg:col-span-5 flex flex-col gap-6 w-full">
-                    
                     {/* Manual entry Card */}
-                    <div class="glass p-6 rounded-2xl border border-white/5 flex flex-col gap-4">
+                    <Card padding="lg" className="rounded-2xl border-white/5 flex flex-col gap-4">
                         <h3 class="text-base font-bold text-white flex items-center gap-2">
-                            <i class="fas fa-plus text-cyan-400"></i>
+                            <i class="fas fa-plus text-sky-400" aria-hidden="true"></i>
                             {t('crud_add_datapoint') || 'Add Data Point'}
                         </h3>
-                        
-                        <form onSubmit={handleManualInsert} class="flex flex-col gap-4">
-                            <div class="flex flex-col gap-1.5">
-                                <label class="text-[0.7rem] uppercase tracking-wider font-bold text-slate-400">{t('crud_timestamp') || 'Timestamp'}</label>
-                                <input 
-                                    type="datetime-local" 
-                                    class="form-input" 
+
+                        <form onSubmit={(e) => void handleManualInsert(e)} class="flex flex-col gap-4">
+                            <FormField label={t('crud_timestamp') || 'Timestamp'}>
+                                <input
+                                    type="datetime-local"
+                                    class="form-input"
                                     value={manualDate}
-                                    onChange={(e) => setManualDate((e.target as HTMLInputElement).value)}
+                                    onChange={(e) =>
+                                        setManualDate((e.target as HTMLInputElement).value)
+                                    }
                                     step="1"
                                 />
-                            </div>
+                            </FormField>
 
-                            <div class="flex flex-col gap-1.5">
-                                <label class="text-[0.7rem] uppercase tracking-wider font-bold text-slate-400">{t('crud_value') || 'Value'}</label>
-                                <input 
-                                    type="text" 
-                                    class="form-input font-mono" 
+                            <FormField label={t('crud_value') || 'Value'}>
+                                <input
+                                    type="text"
+                                    class="form-input font-mono"
                                     placeholder="e.g. 23.5 or Active"
                                     value={manualValue}
-                                    onInput={(e) => setManualValue((e.target as HTMLInputElement).value)}
+                                    onInput={(e) =>
+                                        setManualValue((e.target as HTMLInputElement).value)
+                                    }
                                 />
-                            </div>
+                            </FormField>
 
                             <div class="flex items-center gap-2 py-1">
-                                <input 
-                                    type="checkbox" 
+                                <input
+                                    type="checkbox"
                                     id="manualIsString"
-                                    class="w-4 h-4 rounded bg-slate-900 border-slate-700 text-cyan-400 focus:ring-cyan-400 cursor-pointer"
+                                    class="w-4 h-4 rounded bg-slate-900 border-slate-700 text-sky-400 focus:ring-sky-400 cursor-pointer"
                                     checked={manualIsString}
-                                    onChange={(e) => setManualIsString((e.target as HTMLInputElement).checked)}
+                                    onChange={(e) =>
+                                        setManualIsString((e.target as HTMLInputElement).checked)
+                                    }
                                 />
-                                <label for="manualIsString" class="text-xs text-slate-300 font-semibold cursor-pointer">
+                                <label
+                                    for="manualIsString"
+                                    class="text-xs text-slate-300 font-semibold cursor-pointer"
+                                >
                                     {t('crud_store_as_string') || 'Store as text/string value'}
                                 </label>
                             </div>
 
-                            {insertSuccess && <div class="text-xs bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-3 py-2 rounded-lg">{insertSuccess}</div>}
-                            {insertError && <div class="text-xs bg-red-500/10 text-red-400 border border-red-500/20 px-3 py-2 rounded-lg">{insertError}</div>}
+                            {insertSuccess && (
+                                <div class="text-xs bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-3 py-2 rounded-lg">
+                                    {insertSuccess}
+                                </div>
+                            )}
+                            {insertError && <ErrorState compact message={insertError} />}
 
-                            <button type="submit" class="btn-primary w-full bg-cyan-400 hover:bg-cyan-500 text-slate-900 font-bold py-2.5 rounded-xl text-sm justify-center">
-                                <i class="fas fa-save"></i>
+                            <Button
+                                type="submit"
+                                variant="primary"
+                                icon="fa-save"
+                                loading={isInserting}
+                                className="w-full py-2.5"
+                            >
                                 {t('crud_btn_insert') || 'Insert Record'}
-                            </button>
+                            </Button>
                         </form>
-                    </div>
+                    </Card>
 
                     {/* Delete range Card */}
-                    <div class="glass p-6 rounded-2xl border border-white/5 flex flex-col gap-4">
+                    <Card padding="lg" className="rounded-2xl border-white/5 flex flex-col gap-4">
                         <h3 class="text-base font-bold text-white flex items-center gap-2">
-                            <i class="fas fa-trash-alt text-red-400"></i>
+                            <i class="fas fa-trash-alt text-red-400" aria-hidden="true"></i>
                             {t('crud_delete_range') || 'Delete Range'}
                         </h3>
-                        
+
                         <div class="flex flex-col gap-3">
                             <div class="grid grid-cols-2 gap-3">
-                                <div class="flex flex-col gap-1.5">
-                                    <label class="text-[0.7rem] uppercase tracking-wider font-bold text-slate-400">{t('crud_start') || 'Start'}</label>
-                                    <input 
-                                        type="datetime-local" 
-                                        class="form-input" 
+                                <FormField label={t('crud_start') || 'Start'}>
+                                    <input
+                                        type="datetime-local"
+                                        class="form-input"
                                         value={deleteStartDate}
-                                        onChange={(e) => setDeleteStartDate((e.target as HTMLInputElement).value)}
+                                        onChange={(e) =>
+                                            setDeleteStartDate(
+                                                (e.target as HTMLInputElement).value
+                                            )
+                                        }
                                     />
-                                </div>
-                                <div class="flex flex-col gap-1.5">
-                                    <label class="text-[0.7rem] uppercase tracking-wider font-bold text-slate-400">{t('crud_end') || 'End'}</label>
-                                    <input 
-                                        type="datetime-local" 
-                                        class="form-input" 
+                                </FormField>
+                                <FormField label={t('crud_end') || 'End'}>
+                                    <input
+                                        type="datetime-local"
+                                        class="form-input"
                                         value={deleteEndDate}
-                                        onChange={(e) => setDeleteEndDate((e.target as HTMLInputElement).value)}
+                                        onChange={(e) =>
+                                            setDeleteEndDate((e.target as HTMLInputElement).value)
+                                        }
                                     />
-                                </div>
+                                </FormField>
                             </div>
 
-                            {deleteSuccess && <div class="text-xs bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-3 py-2 rounded-lg">{deleteSuccess}</div>}
-                            {deleteError && <div class="text-xs bg-red-500/10 text-red-400 border border-red-500/20 px-3 py-2 rounded-lg">{deleteError}</div>}
+                            {deleteSuccess && (
+                                <div class="text-xs bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-3 py-2 rounded-lg">
+                                    {deleteSuccess}
+                                </div>
+                            )}
+                            {deleteError && <ErrorState compact message={deleteError} />}
 
-                            <button 
-                                onClick={handleDeleteRange}
-                                class="btn-primary w-full bg-red-500/10 border border-red-500/30 hover:bg-red-500/20 text-red-400 font-bold py-2.5 rounded-xl text-sm justify-center"
+                            <Button
+                                variant="danger"
+                                icon="fa-trash"
+                                loading={isDeletingRange}
+                                onClick={() => void handleDeleteRange()}
+                                className="w-full py-2.5"
                             >
-                                <i class="fas fa-trash"></i>
                                 {t('crud_btn_delete_range') || 'Delete Selected Range'}
-                            </button>
+                            </Button>
                         </div>
-                    </div>
+                    </Card>
                 </div>
 
                 {/* Right side CSV Importer Card */}
                 <div class="lg:col-span-7 w-full">
-                    <div class="glass p-6 rounded-2xl border border-white/5 flex flex-col gap-4 min-h-[460px]">
+                    <Card
+                        padding="lg"
+                        className="rounded-2xl border-white/5 flex flex-col gap-4 min-h-[460px]"
+                    >
                         <h3 class="text-base font-bold text-white flex items-center gap-2">
-                            <i class="fas fa-file-csv text-cyan-400"></i>
+                            <i class="fas fa-file-csv text-sky-400" aria-hidden="true"></i>
                             {t('crud_import_csv') || 'Bulk CSV Import'}
                         </h3>
 
                         <div class="flex flex-col gap-4">
                             {/* Drag and Drop zone */}
-                            <div 
+                            <div
                                 onClick={() => fileInputRef.current?.click()}
-                                class="border-2 border-dashed border-slate-700 hover:border-cyan-400/50 hover:bg-cyan-400/5 rounded-2xl p-8 text-center cursor-pointer transition-all duration-200"
+                                class="border-2 border-dashed border-slate-700 hover:border-sky-400/50 hover:bg-sky-400/5 rounded-2xl p-8 text-center cursor-pointer transition-all duration-200"
                             >
-                                <input 
+                                <input
                                     ref={fileInputRef}
-                                    type="file" 
+                                    type="file"
                                     accept=".csv,.txt"
                                     class="hidden"
                                     onChange={handleFileChange}
                                 />
-                                <i class="fas fa-cloud-upload-alt text-slate-500 text-3xl mb-2"></i>
+                                <i
+                                    class="fas fa-cloud-upload-alt text-slate-500 text-3xl mb-2"
+                                    aria-hidden="true"
+                                ></i>
                                 <p class="text-sm font-semibold text-slate-300">
-                                    {csvFile ? csvFile.name : (t('crud_drag_csv_here') || 'Drag & Drop CSV file, or click to select')}
+                                    {csvFile
+                                        ? csvFile.name
+                                        : t('crud_drag_csv_here') ||
+                                          'Drag & Drop CSV file, or click to select'}
                                 </p>
-                                <p class="text-xs text-slate-500 mt-1">Supports Timestamp, Value mappings</p>
+                                <p class="text-xs text-slate-500 mt-1">
+                                    Supports Timestamp, Value mappings
+                                </p>
                             </div>
 
                             {/* Parsing Options */}
@@ -612,60 +686,97 @@ export function TelemetryCrudPage({ initialKey }: { initialKey?: string | null }
                                 <div class="p-4 bg-slate-900/60 border border-slate-800 rounded-xl flex flex-col gap-4">
                                     <div class="flex items-center gap-4">
                                         <div class="flex items-center gap-2">
-                                            <input 
-                                                type="checkbox" 
+                                            <input
+                                                type="checkbox"
                                                 id="hasHeader"
-                                                class="w-4 h-4 rounded bg-slate-950 border-slate-700 text-cyan-400 focus:ring-cyan-400"
+                                                class="w-4 h-4 rounded bg-slate-950 border-slate-700 text-sky-400 focus:ring-sky-400"
                                                 checked={hasHeader}
-                                                onChange={(e) => setHasHeader((e.target as HTMLInputElement).checked)}
+                                                onChange={(e) =>
+                                                    setHasHeader(
+                                                        (e.target as HTMLInputElement).checked
+                                                    )
+                                                }
                                             />
-                                            <label for="hasHeader" class="text-xs text-slate-300 font-semibold cursor-pointer">
+                                            <label
+                                                for="hasHeader"
+                                                class="text-xs text-slate-300 font-semibold cursor-pointer"
+                                            >
                                                 {t('crud_csv_has_header') || 'CSV has headers'}
                                             </label>
                                         </div>
                                     </div>
 
                                     <div class="grid grid-cols-2 gap-4">
-                                        <div class="flex flex-col gap-1.5">
-                                            <label class="text-[0.7rem] uppercase tracking-wider font-bold text-slate-400">{t('crud_col_timestamp') || 'Timestamp Column'}</label>
-                                            <select 
+                                        <FormField
+                                            label={
+                                                t('crud_col_timestamp') || 'Timestamp Column'
+                                            }
+                                        >
+                                            <select
                                                 class="form-select text-xs"
                                                 value={tsColumnIdx}
-                                                onChange={(e) => setTsColumnIdx(parseInt((e.target as HTMLSelectElement).value, 10))}
+                                                onChange={(e) =>
+                                                    setTsColumnIdx(
+                                                        parseInt(
+                                                            (e.target as HTMLSelectElement).value,
+                                                            10
+                                                        )
+                                                    )
+                                                }
                                             >
                                                 {columns.map((col, idx) => (
-                                                    <option key={idx} value={idx}>{col} (col {idx + 1})</option>
+                                                    <option key={idx} value={idx}>
+                                                        {col} (col {idx + 1})
+                                                    </option>
                                                 ))}
                                             </select>
-                                        </div>
-                                        <div class="flex flex-col gap-1.5">
-                                            <label class="text-[0.7rem] uppercase tracking-wider font-bold text-slate-400">{t('crud_col_value') || 'Value Column'}</label>
-                                            <select 
+                                        </FormField>
+                                        <FormField label={t('crud_col_value') || 'Value Column'}>
+                                            <select
                                                 class="form-select text-xs"
                                                 value={valColumnIdx}
-                                                onChange={(e) => setValColumnIdx(parseInt((e.target as HTMLSelectElement).value, 10))}
+                                                onChange={(e) =>
+                                                    setValColumnIdx(
+                                                        parseInt(
+                                                            (e.target as HTMLSelectElement).value,
+                                                            10
+                                                        )
+                                                    )
+                                                }
                                             >
                                                 {columns.map((col, idx) => (
-                                                    <option key={idx} value={idx}>{col} (col {idx + 1})</option>
+                                                    <option key={idx} value={idx}>
+                                                        {col} (col {idx + 1})
+                                                    </option>
                                                 ))}
                                             </select>
-                                        </div>
+                                        </FormField>
                                     </div>
                                 </div>
                             )}
 
-                            {csvError && <div class="text-xs bg-red-500/10 text-red-400 border border-red-500/20 px-3 py-2 rounded-lg">{csvError}</div>}
-                            {csvSuccess && <div class="text-xs bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-3 py-2 rounded-lg">{csvSuccess}</div>}
+                            {csvError && <ErrorState compact message={csvError} />}
+                            {csvSuccess && (
+                                <div class="text-xs bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-3 py-2 rounded-lg">
+                                    {csvSuccess}
+                                </div>
+                            )}
 
                             {/* Upload progress */}
                             {isUploading && (
                                 <div class="flex flex-col gap-2 p-3 bg-slate-900 border border-slate-800 rounded-xl">
                                     <div class="flex justify-between text-xs font-semibold text-slate-300">
                                         <span>{t('crud_uploading') || 'Uploading...'}</span>
-                                        <span>{uploadCount} / {parsedPoints.length} ({uploadProgress}%)</span>
+                                        <span>
+                                            {uploadCount} / {parsedPoints.length} ({uploadProgress}
+                                            %)
+                                        </span>
                                     </div>
                                     <div class="w-full bg-slate-800 h-2 rounded-full overflow-hidden">
-                                        <div class="bg-cyan-400 h-full transition-all duration-300" style={{ width: `${uploadProgress}%` }}></div>
+                                        <div
+                                            class="bg-sky-400 h-full transition-all duration-300"
+                                            style={{ width: `${uploadProgress}%` }}
+                                        ></div>
                                     </div>
                                 </div>
                             )}
@@ -673,7 +784,9 @@ export function TelemetryCrudPage({ initialKey }: { initialKey?: string | null }
                             {/* Preview parsed values */}
                             {parsedPoints.length > 0 && !isUploading && (
                                 <div class="flex flex-col gap-2">
-                                    <div class="text-xs font-bold text-slate-400 uppercase tracking-wider">{t('crud_preview') || 'Data Preview'}</div>
+                                    <div class="text-xs font-bold text-slate-400 uppercase tracking-wider">
+                                        {t('crud_preview') || 'Data Preview'}
+                                    </div>
                                     <div class="max-h-36 overflow-y-auto border border-white/5 rounded-xl bg-slate-900/40">
                                         <table class="lv-table text-xs">
                                             <thead>
@@ -687,14 +800,20 @@ export function TelemetryCrudPage({ initialKey }: { initialKey?: string | null }
                                                 {parsedPoints.slice(0, 5).map((pt, idx) => (
                                                     <tr key={idx}>
                                                         <td class="text-slate-500">#{idx + 1}</td>
-                                                        <td>{formatDate(pt.ts)}</td>
-                                                        <td class="text-cyan-400 font-mono font-bold">{pt.value.toString()}</td>
+                                                        <td>{formatDateTime(pt.ts)}</td>
+                                                        <td class="text-sky-400 font-mono font-bold">
+                                                            {pt.value.toString()}
+                                                        </td>
                                                     </tr>
                                                 ))}
                                                 {parsedPoints.length > 5 && (
                                                     <tr>
-                                                        <td colspan={3} class="p-2 text-center text-slate-500 font-medium italic border-none">
-                                                            ...and {parsedPoints.length - 5} more rows
+                                                        <td
+                                                            colspan={3}
+                                                            class="p-2 text-center text-slate-500 font-medium italic border-none"
+                                                        >
+                                                            ...and {parsedPoints.length - 5} more
+                                                            rows
                                                         </td>
                                                     </tr>
                                                 )}
@@ -702,56 +821,70 @@ export function TelemetryCrudPage({ initialKey }: { initialKey?: string | null }
                                         </table>
                                     </div>
 
-                                    <button 
-                                        onClick={handleBulkUpload}
-                                        class="btn-primary w-full bg-cyan-400 hover:bg-cyan-500 text-slate-900 font-bold py-3 rounded-xl text-sm justify-center mt-2 shadow-[0_0_15px_rgba(34,211,238,0.2)]"
+                                    <Button
+                                        variant="primary"
+                                        icon="fa-file-import"
+                                        onClick={() => void handleBulkUpload()}
+                                        className="w-full py-3 mt-2 shadow-[0_0_15px_rgba(56,189,248,0.2)]"
                                     >
-                                        <i class="fas fa-file-import"></i>
                                         {t('crud_btn_import') || 'Import Parsed Points'}
-                                    </button>
+                                    </Button>
                                 </div>
                             )}
                         </div>
-                    </div>
+                    </Card>
                 </div>
-
             </div>
 
             {/* Bottom section: Query existing historical records table */}
-            <div class="glass p-6 rounded-2xl border border-white/5 flex flex-col gap-6">
+            <Card padding="lg" className="rounded-2xl border-white/5 flex flex-col gap-6">
                 <div class="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
                     <h3 class="text-base font-bold text-white flex items-center gap-2">
-                        <i class="fas fa-list-ul text-cyan-400"></i>
+                        <i class="fas fa-list-ul text-sky-400" aria-hidden="true"></i>
                         {t('crud_view_history') || 'Query Historical Data'}
                     </h3>
-                    
+
                     <div class="flex flex-wrap items-center gap-3 w-full md:w-auto">
                         <div class="flex items-center gap-1 bg-slate-900/60 border border-slate-700/60 rounded-xl px-3 py-1.5">
-                            <label class="text-[0.7rem] uppercase tracking-wider font-bold text-slate-400 mr-2">{t('crud_start') || 'Start'}</label>
-                            <input 
-                                type="datetime-local" 
-                                class="bg-transparent border-none outline-none text-xs text-white" 
+                            <label class="text-[0.7rem] uppercase tracking-wider font-bold text-slate-400 mr-2">
+                                {t('crud_start') || 'Start'}
+                            </label>
+                            <input
+                                type="datetime-local"
+                                class="bg-transparent border-none outline-none text-xs text-white"
                                 value={startQueryDate}
-                                onChange={(e) => setStartQueryDate((e.target as HTMLInputElement).value)}
+                                onChange={(e) =>
+                                    setStartQueryDate((e.target as HTMLInputElement).value)
+                                }
                             />
                         </div>
 
                         <div class="flex items-center gap-1 bg-slate-900/60 border border-slate-700/60 rounded-xl px-3 py-1.5">
-                            <label class="text-[0.7rem] uppercase tracking-wider font-bold text-slate-400 mr-2">{t('crud_end') || 'End'}</label>
-                            <input 
-                                type="datetime-local" 
-                                class="bg-transparent border-none outline-none text-xs text-white" 
+                            <label class="text-[0.7rem] uppercase tracking-wider font-bold text-slate-400 mr-2">
+                                {t('crud_end') || 'End'}
+                            </label>
+                            <input
+                                type="datetime-local"
+                                class="bg-transparent border-none outline-none text-xs text-white"
                                 value={endQueryDate}
-                                onChange={(e) => setEndQueryDate((e.target as HTMLInputElement).value)}
+                                onChange={(e) =>
+                                    setEndQueryDate((e.target as HTMLInputElement).value)
+                                }
                             />
                         </div>
 
                         <div class="flex items-center gap-1 bg-slate-900/60 border border-slate-700/60 rounded-xl px-3 py-1.5 w-28">
-                            <label class="text-[0.7rem] uppercase tracking-wider font-bold text-slate-400 mr-2">{t('crud_limit') || 'Limit'}</label>
-                            <select 
+                            <label class="text-[0.7rem] uppercase tracking-wider font-bold text-slate-400 mr-2">
+                                {t('crud_limit') || 'Limit'}
+                            </label>
+                            <select
                                 class="bg-transparent border-none outline-none text-xs text-white cursor-pointer w-full"
                                 value={queryLimit}
-                                onChange={(e) => setQueryLimit(parseInt((e.target as HTMLSelectElement).value, 10))}
+                                onChange={(e) =>
+                                    setQueryLimit(
+                                        parseInt((e.target as HTMLSelectElement).value, 10)
+                                    )
+                                }
                             >
                                 <option value={100}>100</option>
                                 <option value={500}>500</option>
@@ -760,61 +893,75 @@ export function TelemetryCrudPage({ initialKey }: { initialKey?: string | null }
                             </select>
                         </div>
 
-                        <button 
-                            onClick={handleQuery}
-                            disabled={isQuerying}
-                            class="btn-primary bg-cyan-400 hover:bg-cyan-500 text-slate-900 font-bold px-4 py-2 rounded-xl text-xs"
+                        <Button
+                            variant="primary"
+                            size="sm"
+                            icon="fa-search"
+                            loading={isQuerying}
+                            onClick={() => void handleQuery()}
                         >
-                            {isQuerying ? <i class="fas fa-spinner fa-spin mr-1"></i> : <i class="fas fa-search mr-1"></i>}
                             {t('crud_btn_query') || 'Query'}
-                        </button>
+                        </Button>
                     </div>
                 </div>
 
-                {queryError && <div class="text-xs bg-red-500/10 text-red-400 border border-red-500/20 px-3 py-2 rounded-lg">{queryError}</div>}
+                {queryError && (
+                    <ErrorState
+                        compact
+                        message={queryError}
+                        onRetry={() => void handleQuery()}
+                    />
+                )}
 
                 {/* Query Result table */}
                 <div class="max-h-[500px] overflow-y-auto border border-white/5 rounded-xl bg-slate-900/20">
-                    <table class="lv-table text-sm">
-                        <thead>
-                            <tr class="sticky top-0 backdrop-blur-md bg-slate-900/80">
-                                <th>#</th>
-                                <th>Time</th>
-                                <th class="font-mono">Value</th>
-                                <th class="text-right">Actions</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {queriedData.length === 0 ? (
-                                <tr>
-                                    <td colspan={4} class="p-8 text-center text-slate-500 font-medium italic border-none">
-                                        {isQuerying ? (t('loading') || 'Loading data...') : (t('crud_no_data') || 'No data points matching query range.')}
-                                    </td>
+                    {queriedData.length === 0 ? (
+                        isQuerying ? (
+                            <PageLoader label={t('loading') || 'Loading data...'} />
+                        ) : (
+                            <EmptyState
+                                compact
+                                icon="fa-database"
+                                title={t('crud_no_data') || 'No data points matching query range.'}
+                                description="Adjust the time range or click Query to load historical values."
+                            />
+                        )
+                    ) : (
+                        <table class="lv-table text-sm">
+                            <thead>
+                                <tr class="sticky top-0 backdrop-blur-md bg-slate-900/80">
+                                    <th>#</th>
+                                    <th>Time</th>
+                                    <th class="font-mono">Value</th>
+                                    <th class="text-right">Actions</th>
                                 </tr>
-                            ) : (
-                                queriedData.map((pt, idx) => (
+                            </thead>
+                            <tbody>
+                                {queriedData.map((pt, idx) => (
                                     <tr key={pt.ts}>
                                         <td class="text-slate-500">#{idx + 1}</td>
-                                        <td class="font-semibold">{formatDate(pt.ts)}</td>
-                                        <td class="text-cyan-400 font-mono font-black">
+                                        <td class="font-semibold">{formatDateTime(pt.ts)}</td>
+                                        <td class="text-sky-400 font-mono font-black">
                                             {pt.value != null ? pt.value : pt.valueStr}
                                         </td>
                                         <td class="text-right">
-                                            <button 
-                                                onClick={() => handleDeleteSingle(pt.ts)}
-                                                class="text-red-400 hover:text-red-300 bg-red-500/5 hover:bg-red-500/15 border border-red-500/10 hover:border-red-500/30 px-2 py-1 rounded-lg text-xs transition-all cursor-pointer"
+                                            <Button
+                                                variant="danger"
+                                                size="sm"
+                                                icon="fa-trash-alt"
                                                 title="Delete this point"
-                                            >
-                                                <i class="fas fa-trash-alt"></i>
-                                            </button>
+                                                aria-label="Delete this point"
+                                                onClick={() => void handleDeleteSingle(pt.ts)}
+                                                className="px-2 py-1"
+                                            />
                                         </td>
                                     </tr>
-                                ))
-                            )}
-                        </tbody>
-                    </table>
+                                ))}
+                            </tbody>
+                        </table>
+                    )}
                 </div>
-            </div>
+            </Card>
         </div>
     );
 }

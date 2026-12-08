@@ -272,26 +272,6 @@ namespace Pulswerk.Dashboard.Controllers
             return Ok(logs);
         }
 
-        [HttpGet("alarm")]
-        public IActionResult GetAlarms()
-        {
-            var alarms = _data.AlarmStore.GetAllActive();
-            var dtos = alarms.Select(a => new AlarmDisplayDto
-            {
-                AlarmId = a.Id,
-                Type = a.Type,
-                Severity = a.Severity,
-                Status = a.Status,
-                Message = a.Message,
-                Originator = a.Originator,
-                Time = DateTimeOffset.FromUnixTimeMilliseconds(a.CreatedAt).ToString("o"),
-                AckComment = a.AckComment,
-                BacnetAckKey = a.BacnetAckKey
-            }).ToList();
-
-            return Ok(dtos);
-        }
-
         [HttpGet("connection-health/{connId}")]
         public IActionResult GetConnectionHealth(string connId)
         {
@@ -544,37 +524,6 @@ namespace Pulswerk.Dashboard.Controllers
             catch { /* don't fail on malformed reports */ }
 
             return Ok();
-        }
-
-        [HttpGet("user")]
-        public IActionResult GetUser()
-        {
-            var serverCfg = _data.Config.Server;
-            var authCfg = serverCfg?.Auth;
-
-            string? user = DashboardAuth.GetUser(HttpContext, authCfg);
-            var groups = DashboardAuth.GetGroups(HttpContext, authCfg);
-
-            var headers = Request.Headers;
-            string? name = headers["Remote-Name"].FirstOrDefault();
-            string? email = headers["Remote-Email"].FirstOrDefault();
-
-            var dto = new
-            {
-                authenticated = !string.IsNullOrWhiteSpace(user) && user != authCfg?.DefaultUser,
-                isDefault = !string.IsNullOrWhiteSpace(user) && user == authCfg?.DefaultUser,
-                user = user ?? "public",
-                name = name ?? user ?? "Public",
-                email = email ?? "",
-                groups = groups,
-                canWriteValue = DashboardAuth.CanWriteValue(HttpContext, serverCfg),
-                canAckAlarm = DashboardAuth.CanAckAlarm(HttpContext, serverCfg),
-                canEditDashboard = DashboardAuth.CanEditDashboard(HttpContext, serverCfg),
-                canEditFavorites = DashboardAuth.CanEditFavorites(HttpContext, serverCfg),
-                version = _data.Version
-            };
-
-            return Ok(dto);
         }
 
         [HttpGet("config")]

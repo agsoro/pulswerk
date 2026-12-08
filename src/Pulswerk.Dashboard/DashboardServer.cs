@@ -412,18 +412,6 @@ namespace Pulswerk.Dashboard
 
 
 
-        static string? ResolveConfigPath()
-        {
-            var dir = new DirectoryInfo(AppContext.BaseDirectory);
-            while (dir != null)
-            {
-                var path = Path.Combine(dir.FullName, "pulswerk.json");
-                if (File.Exists(path)) return path;
-                dir = dir.Parent;
-            }
-            return null;
-        }
-
         public async Task RunAsync(CancellationToken cancellationToken)
         {
             Log.Info($"[Server] Dashboard starting...");
@@ -486,7 +474,7 @@ namespace Pulswerk.Dashboard
             };
             foreach (var c in directCandidates)
             {
-                if (Directory.Exists(c) && (File.Exists(Path.Combine(c, "dashboard.html")) || Directory.Exists(Path.Combine(c, "css"))))
+                if (Directory.Exists(c) && (Directory.Exists(Path.Combine(c, "css")) || Directory.Exists(Path.Combine(c, "dist"))))
                     return Path.GetFullPath(c);
             }
 
@@ -495,7 +483,7 @@ namespace Pulswerk.Dashboard
             while (dir != null)
             {
                 var directWww = Path.Combine(dir.FullName, "wwwroot");
-                if (Directory.Exists(directWww) && (File.Exists(Path.Combine(directWww, "dashboard.html")) || Directory.Exists(Path.Combine(directWww, "css"))))
+                if (Directory.Exists(directWww) && (Directory.Exists(Path.Combine(directWww, "css")) || Directory.Exists(Path.Combine(directWww, "dist"))))
                     return Path.GetFullPath(directWww);
 
                 var srcDashWww = Path.Combine(dir.FullName, "src", "Pulswerk.Dashboard", "wwwroot");

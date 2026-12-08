@@ -1,7 +1,6 @@
-// @ts-nocheck
 /**
  * Reusable Time-Window Selector
- * 
+ *
  * Usage:
  *   const tw = createTimeWindowSelector(containerEl, {
  *       onChange: (range) => { ... },
@@ -13,7 +12,29 @@
  *   tw.destroy();
  */
 
-const TW_PRESETS = [
+export type TimeWindowMode = 'realtime' | 'history';
+
+export interface TimeWindowPreset {
+    label: string;
+    ms: number;
+}
+
+export interface TimeWindowRange {
+    startTs: number;
+    endTs: number;
+    mode: TimeWindowMode;
+    realtimeMs?: number;
+}
+
+export interface TimeWindowOptions {
+    mode?: TimeWindowMode | string;
+    realtimeMs?: number;
+    histFrom?: number | null;
+    histTo?: number | null;
+    onChange?: (range: TimeWindowRange) => void;
+}
+
+const TW_PRESETS: ReadonlyArray<TimeWindowPreset> = [
     { label: 'Last 5 min',    ms: 300000 },
     { label: 'Last 15 min',   ms: 900000 },
     { label: 'Last 1 hour',   ms: 3600000 },
@@ -24,12 +45,15 @@ const TW_PRESETS = [
     { label: 'Last 30 days',  ms: 2592000000 }
 ];
 
-function createTimeWindowSelector(container: HTMLElement, opts: any = {}): ITimeWindowSelector {
-    let mode: string = opts.mode || 'realtime';
-    let realtimeMs: number = opts.realtimeMs || 3600000;
-    let histFrom: number | null = opts.histFrom || null;
-    let histTo: number | null = opts.histTo || null;
-    const onChange = opts.onChange || (() => {});
+export function createTimeWindowSelector(
+    container: HTMLElement,
+    opts: TimeWindowOptions = {}
+): ITimeWindowSelector {
+    let mode: TimeWindowMode = opts.mode === 'history' ? 'history' : 'realtime';
+    let realtimeMs: number = opts.realtimeMs ?? 3600000;
+    let histFrom: number | null = opts.histFrom ?? null;
+    let histTo: number | null = opts.histTo ?? null;
+    const onChange: (range: TimeWindowRange) => void = opts.onChange ?? (() => {});
     const uid = 'tw_' + Math.random().toString(36).slice(2, 8);
 
     // Build HTML
@@ -66,19 +90,19 @@ function createTimeWindowSelector(container: HTMLElement, opts: any = {}): ITime
     container.appendChild(wrapper);
 
     // Cache DOM refs
-    const labelEl = wrapper.querySelector('.tw-label') as HTMLElement;
-    const iconEl = wrapper.querySelector('.tw-mode-icon') as HTMLElement;
-    const dropdown = wrapper.querySelector('.tw-dropdown') as HTMLElement;
-    const presetGrid = wrapper.querySelector('.tw-presets-grid') as HTMLElement;
-    const realtimePanel = wrapper.querySelector('.tw-realtime-panel') as HTMLElement;
-    const histPanel = wrapper.querySelector('.tw-history-panel') as HTMLElement;
-    const tabs = wrapper.querySelectorAll('.tw-tab');
-    const histFromEl = wrapper.querySelector('.tw-hist-from') as HTMLInputElement;
-    const histToEl = wrapper.querySelector('.tw-hist-to') as HTMLInputElement;
-    const applyBtn = wrapper.querySelector('.tw-apply-btn') as HTMLElement;
+    const labelEl = wrapper.querySelector<HTMLElement>('.tw-label')!;
+    const iconEl = wrapper.querySelector<HTMLElement>('.tw-mode-icon')!;
+    const dropdown = wrapper.querySelector<HTMLElement>('.tw-dropdown')!;
+    const presetGrid = wrapper.querySelector<HTMLElement>('.tw-presets-grid')!;
+    const realtimePanel = wrapper.querySelector<HTMLElement>('.tw-realtime-panel')!;
+    const histPanel = wrapper.querySelector<HTMLElement>('.tw-history-panel')!;
+    const tabs = wrapper.querySelectorAll<HTMLButtonElement>('.tw-tab');
+    const histFromEl = wrapper.querySelector<HTMLInputElement>('.tw-hist-from')!;
+    const histToEl = wrapper.querySelector<HTMLInputElement>('.tw-hist-to')!;
+    const applyBtn = wrapper.querySelector<HTMLButtonElement>('.tw-apply-btn')!;
 
     // Build presets
-    function buildPresets() {
+    function buildPresets(): void {
         presetGrid.innerHTML = TW_PRESETS.map(p =>
             `<button class="tw-preset${p.ms === realtimeMs ? ' active' : ''}" data-ms="${p.ms}">${p.label}</button>`
         ).join('');
@@ -86,7 +110,7 @@ function createTimeWindowSelector(container: HTMLElement, opts: any = {}): ITime
     buildPresets();
 
     // Update label
-    function updateLabel() {
+    function updateLabel(): void {
         if (mode === 'realtime') {
             const p = TW_PRESETS.find(x => x.ms === realtimeMs);
             labelEl.textContent = p ? p.label : `Last ${Math.round(realtimeMs / 60000)} min`;
@@ -101,8 +125,8 @@ function createTimeWindowSelector(container: HTMLElement, opts: any = {}): ITime
     updateLabel();
 
     // Toggle dropdown
-    wrapper.addEventListener('click', e => {
-        if ((e.target as HTMLElement).closest('.tw-dropdown')) return;
+    wrapper.addEventListener('click', (e: MouseEvent) => {
+        if ((e.target as HTMLElement | null)?.closest('.tw-dropdown')) return;
         e.stopPropagation();
         dropdown.classList.toggle('open');
     });
@@ -110,10 +134,10 @@ function createTimeWindowSelector(container: HTMLElement, opts: any = {}): ITime
     // Tab switching
     tabs.forEach(tab => {
         tab.addEventListener('click', () => {
-            const m = (tab as HTMLElement).dataset.twMode;
-            if (!m) return;
+            const m = tab.dataset.twMode;
+            if (m !== 'realtime' && m !== 'history') return;
             mode = m;
-            tabs.forEach(t => t.classList.toggle('active', (t as HTMLElement).dataset.twMode === m));
+            tabs.forEach(t => t.classList.toggle('active', t.dataset.twMode === m));
             realtimePanel.style.display = m === 'realtime' ? '' : 'none';
             histPanel.style.display = m === 'history' ? '' : 'none';
             if (m === 'history' && !histFromEl.value) {
@@ -126,10 +150,10 @@ function createTimeWindowSelector(container: HTMLElement, opts: any = {}): ITime
     });
 
     // Preset click
-    presetGrid.addEventListener('click', e => {
-        const btn = (e.target as HTMLElement).closest('.tw-preset') as HTMLElement;
+    presetGrid.addEventListener('click', (e: MouseEvent) => {
+        const btn = (e.target as HTMLElement | null)?.closest<HTMLElement>('.tw-preset');
         if (!btn) return;
-        realtimeMs = parseInt(btn.dataset.ms || '3600000');
+        realtimeMs = parseInt(btn.dataset.ms || '3600000', 10);
         mode = 'realtime';
         presetGrid.querySelectorAll('.tw-preset').forEach(b => b.classList.remove('active'));
         btn.classList.add('active');
@@ -140,7 +164,8 @@ function createTimeWindowSelector(container: HTMLElement, opts: any = {}): ITime
 
     // Apply history
     applyBtn.addEventListener('click', () => {
-        const from = histFromEl.value, to = histToEl.value;
+        const from = histFromEl.value;
+        const to = histToEl.value;
         if (!from || !to) return;
         histFrom = new Date(from).getTime();
         histTo = new Date(to).getTime();
@@ -151,30 +176,41 @@ function createTimeWindowSelector(container: HTMLElement, opts: any = {}): ITime
     });
 
     // Close on outside click
-    function onDocClick(e: Event) {
+    function onDocClick(e: Event): void {
         if (!wrapper.contains(e.target as Node)) dropdown.classList.remove('open');
     }
     document.addEventListener('click', onDocClick);
 
     // Public API
-    function getRange() {
-        if (mode === 'history' && histFrom && histTo) return { startTs: histFrom, endTs: histTo, mode: 'history' };
+    function getRange(): TimeWindowRange {
+        if (mode === 'history' && histFrom && histTo) {
+            return { startTs: histFrom, endTs: histTo, mode: 'history' };
+        }
         const now = Date.now();
         return { startTs: now - realtimeMs, endTs: now, mode: 'realtime', realtimeMs };
     }
 
-    function setPreset(ms: number) {
-        realtimeMs = ms; mode = 'realtime';
-        buildPresets(); updateLabel();
+    function setPreset(ms: number): void {
+        realtimeMs = ms;
+        mode = 'realtime';
+        buildPresets();
+        updateLabel();
         onChange(getRange());
     }
 
-    function destroy() {
+    function destroy(): void {
         document.removeEventListener('click', onDocClick);
         wrapper.remove();
     }
 
-    return { getRange, setPreset, updateLabel, destroy, get mode() { return mode; }, get realtimeMs() { return realtimeMs; } };
+    return {
+        getRange,
+        setPreset,
+        updateLabel,
+        destroy,
+        get mode() { return mode; },
+        get realtimeMs() { return realtimeMs; }
+    };
 }
 
-(window as any).createTimeWindowSelector = createTimeWindowSelector;
+window.createTimeWindowSelector = createTimeWindowSelector;

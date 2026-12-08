@@ -11,6 +11,7 @@ namespace Pulswerk.Dashboard.Tests
     {
         private static readonly string RootPath = FindRootPath();
         private static readonly string WwwRoot = Path.Combine(RootPath, "src", "Pulswerk.Dashboard", "wwwroot");
+        private static readonly string FrontendRoot = Path.Combine(RootPath, "src", "Pulswerk.Dashboard", "src", "frontend");
         private static readonly string PagesRoot = Path.Combine(RootPath, "src", "Pulswerk.Dashboard", "Pages");
 
         private static string FindRootPath()
@@ -26,10 +27,10 @@ namespace Pulswerk.Dashboard.Tests
         [Fact]
         public void All_I18n_Keys_Should_Be_Translated_In_All_Languages()
         {
-            // 1. Get defined keys from i18n.js
-            var i18nJsPath = Path.Combine(WwwRoot, "js", "i18n.js");
-            Assert.True(File.Exists(i18nJsPath), "i18n.js not found at " + i18nJsPath);
-            var i18nContent = File.ReadAllText(i18nJsPath);
+            // 1. Get defined keys from src/frontend/i18n.ts
+            var i18nPath = Path.Combine(FrontendRoot, "i18n.ts");
+            Assert.True(File.Exists(i18nPath), "i18n.ts not found at " + i18nPath);
+            var i18nContent = File.ReadAllText(i18nPath);
 
             var enKeys = ExtractKeysFromJs(i18nContent, "'en'");
             var deKeys = ExtractKeysFromJs(i18nContent, "'de'");
@@ -38,11 +39,13 @@ namespace Pulswerk.Dashboard.Tests
             Assert.NotEmpty(deKeys);
             Assert.Equal(enKeys.OrderBy(x => x), deKeys.OrderBy(x => x));
 
-            // 2. Scan for used keys in .cshtml and .js files
+            // 2. Scan for used keys in .cshtml, .ts, .tsx, and any remaining .js files
             var usedKeys = new HashSet<string>();
             var filesToScan = Directory.GetFiles(PagesRoot, "*.cshtml", SearchOption.AllDirectories)
+                .Concat(Directory.GetFiles(FrontendRoot, "*.ts", SearchOption.AllDirectories))
+                .Concat(Directory.GetFiles(FrontendRoot, "*.tsx", SearchOption.AllDirectories))
                 .Concat(Directory.GetFiles(WwwRoot, "*.js", SearchOption.AllDirectories))
-                .Where(f => !f.EndsWith("i18n.js") && !f.Contains("lib") && !f.Contains("dist"));
+                .Where(f => !f.EndsWith("i18n.ts") && !f.EndsWith("i18n.js") && !f.Contains("lib") && !f.Contains("dist"));
 
             foreach (var file in filesToScan)
             {

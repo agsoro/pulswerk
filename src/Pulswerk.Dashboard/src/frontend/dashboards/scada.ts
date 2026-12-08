@@ -1,7 +1,7 @@
-// @ts-nocheck
 import { DashboardService } from './api';
+import { escapeHtml } from '../lib/format';
 import './scada/scada.animation.editor';
-// scada.js – SCADA Background SVGs and Data Points
+// scada.ts – SCADA Background SVGs and Data Points
 // ── SCADA: BACKGROUND SVG ────────────────────────────────────────────────
 function svgColorFilter(hex: string): string {
     const r = parseInt(hex.slice(1, 3), 16) / 255, g = parseInt(hex.slice(3, 5), 16) / 255, b = parseInt(hex.slice(5, 7), 16) / 255;
@@ -17,12 +17,12 @@ function svgColorFilter(hex: string): string {
     return `brightness(0) saturate(100%) invert(${Math.round(l * 100)}%) sepia(80%) saturate(${Math.round(s * 500)}%) hue-rotate(${Math.round(h * 360)}deg) brightness(${brightness.toFixed(2)})`;
 }
 
-export function renderBackgroundSvg(w: any): void {
+export function renderBackgroundSvg(w: IWidget): void {
     const bg = document.getElementById('scadaBg'); if (!bg) return;
     const cfg = w.config || {};
     if (!cfg.svg) return;
 
-    const canvas = document.getElementById('dashCanvas')!;
+    const canvas = document.getElementById('dashCanvas'); if (!canvas) return;
     const cw = canvas.getBoundingClientRect().width;
 
     const el = document.createElement('div');
@@ -119,38 +119,41 @@ function expandCanvasToFit(): void {
 }
 
 document.addEventListener('click', e => {
-    if (!(e.target as HTMLElement).closest('.scada-svg-widget')) {
+    const target = e.target as HTMLElement | null;
+    if (!target?.closest('.scada-svg-widget')) {
         document.querySelectorAll('.scada-svg-widget.selected').forEach(s => s.classList.remove('selected'));
     }
 });
 
-function setSvgZoom(wid: string, val: any): void {
-    const w = dashboard!.widgets!.find(x => x.id === wid); if (!w) return;
+function setSvgZoom(wid: string, val: string | number): void {
+    const w = dashboard?.widgets?.find(x => x.id === wid); if (!w) return;
     const cfg = w.config || {};
-    const newZoom = Math.max(10, Math.min(500, parseInt(val) || 100));
+    const newZoom = Math.max(10, Math.min(500, parseInt(String(val), 10) || 100));
     const baseW = cfg.baseW || 90;
     cfg.posW = Math.round(baseW * newZoom / 100 * 10) / 10;
     cfg.zoom = newZoom;
-    const el = document.querySelector(`.scada-svg-widget[data-wid="${wid}"]`) as HTMLElement;
+    const el = document.querySelector(`.scada-svg-widget[data-wid="${wid}"]`) as HTMLElement | null;
     if (el) {
         el.style.width = cfg.posW + '%';
-        const inp = el.querySelector('.svg-zoom-input') as HTMLInputElement;
+        const inp = el.querySelector<HTMLInputElement>('.svg-zoom-input');
         if (inp) inp.value = String(newZoom);
     }
     expandCanvasToFit();
 }
 
 function initSvgWidgetDrag(el: HTMLElement, w: IWidget): void {
-    const canvas = document.getElementById('dashCanvas')!;
+    const canvas = document.getElementById('dashCanvas'); if (!canvas) return;
     let startX: number, startY: number, startLeft: number, startTop: number, dragging = false;
 
     el.addEventListener('mousedown', e => {
-        if (!isEditing || (e.target as HTMLElement).closest('.svg-toolbar') || (e.target as HTMLElement).closest('.svg-resize')) return;
+        const target = e.target as HTMLElement | null;
+        if (!isEditing || target?.closest('.svg-toolbar') || target?.closest('.svg-resize')) return;
         e.preventDefault(); dragging = true; el.classList.add('dragging');
         const cw = canvas.getBoundingClientRect().width;
         startX = e.clientX; startY = e.clientY;
         startLeft = parseFloat(el.style.left) || 5; startTop = (parseFloat(el.style.top) || 0) / cw * 100;
         const onMove = (ev: MouseEvent) => {
+            if (!dragging) return;
             const r = canvas.getBoundingClientRect();
             const newLeft = startLeft + (ev.clientX - startX) / r.width * 100;
             const newTop = startTop + (ev.clientY - startY) / r.width * 100;
@@ -171,7 +174,7 @@ function initSvgWidgetDrag(el: HTMLElement, w: IWidget): void {
         document.addEventListener('mousemove', onMove); document.addEventListener('mouseup', onUp);
     });
 
-    const rh = el.querySelector('.svg-resize') as HTMLElement;
+    const rh = el.querySelector<HTMLElement>('.svg-resize');
     if (rh) rh.addEventListener('mousedown', e => {
         e.preventDefault(); e.stopPropagation();
         const startW = parseFloat(el.style.width) || 90;
@@ -187,7 +190,7 @@ function initSvgWidgetDrag(el: HTMLElement, w: IWidget): void {
                 w.config.posW = parseFloat(el.style.width);
                 const baseW = w.config.baseW || 90;
                 w.config.zoom = Math.round(w.config.posW / baseW * 100);
-                const zoomInput = el.querySelector('.svg-zoom-input') as HTMLInputElement;
+                const zoomInput = el.querySelector<HTMLInputElement>('.svg-zoom-input');
                 if (zoomInput) zoomInput.value = String(w.config.zoom);
             }
             expandCanvasToFit();
@@ -198,7 +201,7 @@ function initSvgWidgetDrag(el: HTMLElement, w: IWidget): void {
 }
 
 // ── SCADA: DATA POINT RENDERING ──────────────────────────────────────────
-export function renderScadaPoint(w: any): void {
+export function renderScadaPoint(w: IWidget): void {
     const layer = document.getElementById('scadaPoints'); if (!layer) return;
     const cfg = w.config || {};
     const keys = cfg.keys || [];
@@ -219,7 +222,7 @@ export function renderScadaPoint(w: any): void {
     let html = edgeDots;
     if (hasTitle) {
         html += `<div style="font-size:0.72rem;font-weight:600;color:#cbd5e1;letter-spacing:0.02em;padding:0.2rem 0.35rem;margin-bottom:0.2rem;border-bottom:1px solid rgba(255,255,255,0.08);display:flex;align-items:center;gap:0.3rem;background:rgba(255,255,255,0.03);border-radius:4px 4px 0 0">
-            <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(w.title || '')}</span>
+            <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(w.title || '')}</span>
             <i class="fas fa-cog sp-action" title="Edit" onmousedown="event.stopPropagation()" onclick="event.stopPropagation();editWidget('${w.id}')"></i>
             <i class="fas fa-copy sp-action" title="Duplicate" onmousedown="event.stopPropagation()" onclick="event.stopPropagation();duplicateWidget('${w.id}')"></i>
             <i class="fas fa-trash sp-delete" title="Delete" onmousedown="event.stopPropagation()" onclick="event.stopPropagation();removeWidget('${w.id}')"></i>
@@ -233,15 +236,15 @@ export function renderScadaPoint(w: any): void {
     }
 
     html += '<div class="sp-rows">';
-    keys.forEach((key, i) => {
-        const meta = allKeys.find(k => k.key === key) || { key, name: key };
+    keys.forEach((key: string, i: number) => {
+        const meta: ITelemetryMeta = allKeys.find(k => k.key === key) || { key, name: key };
         const name = meta.name || friendlyName(key);
         const units = meta.units || '';
         const borderStyle = layout === 'vertical' && i < keys.length - 1 ? 'border-bottom:1px solid rgba(255,255,255,0.04);' : '';
         html += `<div class="sp-row" style="display:flex;align-items:center;gap:0.4rem;padding:0.15rem 0;${borderStyle}">
-            <a href="#" class="hover:text-sky-400 transition-colors cursor-pointer" data-key="${esc(key)}" onclick="event.preventDefault(); event.stopPropagation(); openTelemetryDetails(this.dataset.key || '')" style="flex:1;font-size:0.68rem;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:120px;text-decoration:none;">${esc(name)}</a>
-            <span class="sp-val" data-key="${key}">---</span>
-            ${units ? `<span class="sp-unit">${esc(units)}</span>` : ''}
+            <a href="#" class="hover:text-sky-400 transition-colors cursor-pointer" data-key="${escapeHtml(key)}" onclick="event.preventDefault(); event.stopPropagation(); openTelemetryDetails(this.dataset.key || '')" style="flex:1;font-size:0.68rem;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:120px;text-decoration:none;">${escapeHtml(name)}</a>
+            <span class="sp-val" data-key="${escapeHtml(key)}">---</span>
+            ${units ? `<span class="sp-unit">${escapeHtml(units)}</span>` : ''}
         </div>`;
     });
     html += '</div>';
@@ -311,7 +314,7 @@ function findOverlappingSvg(pointEl: HTMLElement): HTMLElement | null {
 
 function setPointEdge(wid: string, edge: string, dotEl: HTMLElement): void {
     const w = dashboard?.widgets?.find(x => x.id === wid); if (!w) return;
-    const cfg = w.config || {}, parent = dotEl.closest('.scada-point') as HTMLElement; if (!parent) return;
+    const cfg = w.config || {}, parent = dotEl.closest('.scada-point') as HTMLElement | null; if (!parent) return;
     if (cfg.anchorEdge === edge && cfg.anchorSvg) {
         cfg.anchorEdge = ''; cfg.anchorSvg = ''; delete cfg.anchorW; delete cfg.anchorH; delete parent.dataset.anchorSvg;
     } else {
@@ -330,28 +333,28 @@ function setPointEdge(wid: string, edge: string, dotEl: HTMLElement): void {
 function updateEdgeDotVisibility(pointEl: HTMLElement): void {
     if (!isEditing) return;
     const overSvg = !!findOverlappingSvg(pointEl), anchored = !!pointEl.dataset.anchorSvg;
-    pointEl.querySelectorAll('.sp-edge-dot').forEach(d => (d as HTMLElement).style.display = (overSvg || anchored) ? 'block' : 'none');
+    pointEl.querySelectorAll<HTMLElement>('.sp-edge-dot').forEach(d => { d.style.display = (overSvg || anchored) ? 'block' : 'none'; });
 }
 
 window.addEventListener('resize', () => { repositionAnchoredPoints(); });
 
 async function updateScadaPointValues(w: IWidget): Promise<void> {
     const cfg = w.config || {}, keys = cfg.keys || []; if (!keys.length) return;
-    let data: any; try { data = await DashboardService.fetchLatestValues(keys); } catch (e) { return; }
+    let data: Record<string, any>; try { data = await DashboardService.fetchLatestValues(keys); } catch { return; }
     renderScadaValues(w.id, keys, data);
     if (cfg.anchorSvg) {
-        const el = document.querySelector(`.scada-point[data-wid="${w.id}"]`) as HTMLElement;
+        const el = document.querySelector(`.scada-point[data-wid="${w.id}"]`) as HTMLElement | null;
         if (el) requestAnimationFrame(() => positionScadaPoint(el, cfg));
     }
 }
 
-function renderScadaValues(wid: string, keys: string[], data: any): void {
+function renderScadaValues(wid: string, keys: string[], data: Record<string, any>): void {
     keys.forEach(key => {
         const el = document.querySelector(`.scada-point[data-wid="${wid}"] .sp-val[data-key="${key}"]`); if (!el) return;
-        const val = data?.[key] || '---', meta = allKeys.find(k => k.key === key) || { key, name: key }, type = meta.type || '', display = PulswerkValue.formatDisplay(val, type);
+        const val = data?.[key] || '---', meta: ITelemetryMeta = allKeys.find(k => k.key === key) || { key, name: key }, type = meta.type || '', display = PulswerkValue.formatDisplay(val, type);
         if (PulswerkValue.isBinary(type)) {
             const isOn = display === '1' || ['on', 'ein', 'active', 'ja', 'yes'].includes(display.toLowerCase());
-            el.innerHTML = `<span class="sp-dot" style="background:${isOn ? '#34d399' : '#64748b'}"></span><span class="sp-bool ${isOn ? 'on' : 'off'}">${esc(display)}</span>`;
+            el.innerHTML = `<span class="sp-dot" style="background:${isOn ? '#34d399' : '#64748b'}"></span><span class="sp-bool ${isOn ? 'on' : 'off'}">${escapeHtml(display)}</span>`;
         } else { el.textContent = display; }
         updateHistoryLiveValue(key, display);
     });
@@ -361,7 +364,7 @@ async function updateAllScadaPoints(): Promise<void> {
     if (!dashboard?.widgets) return;
     const scadaWidgets = dashboard.widgets.filter(w => w.type === 'scada-point'), allScadaKeys = [...new Set(scadaWidgets.flatMap(w => (w.config?.keys || [])))];
     if (!allScadaKeys.length) return;
-    let data: any; try { data = await DashboardService.fetchLatestValues(allScadaKeys); } catch (e) { return; }
+    let data: Record<string, any>; try { data = await DashboardService.fetchLatestValues(allScadaKeys); } catch { return; }
     scadaWidgets.forEach(w => renderScadaValues(w.id, w.config?.keys || [], data));
 }
 
@@ -386,28 +389,28 @@ async function showScadaPopup(key: string, triggerEl: HTMLElement): Promise<void
         try {
             const singleMeta = await DashboardService.fetchAvailableTelemetries([key]);
             if (singleMeta && singleMeta.length > 0) {
-                const merged = [...((window as any).allKeys || [])];
+                const merged: ITelemetryMeta[] = [...((window as any).allKeys || [])];
                 if (!merged.some(x => x.key === singleMeta[0].key)) {
                     merged.push(singleMeta[0]);
                 }
                 (window as any).allKeys = merged;
                 allKeys = merged;
             }
-        } catch (e) {
+        } catch {
             allKeys = (window as any).allKeys || [];
         }
     }
-    const meta = allKeys.find(k => k.key === key) || { key, name: key }, icon = typeof getPointIcon === 'function' ? getPointIcon(meta.type || '') : '<i class="fas fa-microchip"></i>';
-    const pp = meta.parentPath || [], pathHtml = pp.map((p: any, i: number) => `<a href="/plswk/assets?node=${p.id}" style="color:inherit;text-decoration:none">${esc(p.name)}</a>${i < pp.length - 1 ? '<i class="fas fa-chevron-right" style="margin:0 0.4rem;font-size:0.55rem;opacity:0.4"></i>' : ''}`).join('');
+    const meta: ITelemetryMeta = allKeys.find(k => k.key === key) || { key, name: key }, icon = typeof getPointIcon === 'function' ? getPointIcon(meta.type || '') : '<i class="fas fa-microchip"></i>';
+    const pp = meta.parentPath || [], pathHtml = pp.map((p: { id: string; name: string }, i: number) => `<a href="/plswk/assets?node=${escapeHtml(p.id)}" style="color:inherit;text-decoration:none">${escapeHtml(p.name)}</a>${i < pp.length - 1 ? '<i class="fas fa-chevron-right" style="margin:0 0.4rem;font-size:0.55rem;opacity:0.4"></i>' : ''}`).join('');
     let currentVal = '---';
     try {
         const data = await DashboardService.fetchLatestValues(key);
         const raw = data?.[key];
         if (raw != null) {
-            currentVal = PulswerkValue.formatDisplay(raw, meta.type);
+            currentVal = PulswerkValue.formatDisplay(raw, meta.type || '');
         }
-    } catch (e) { }
-    content.innerHTML = `<div class="sv-card" style="height:auto"><div class="sv-card-path">${pathHtml || '<span style="opacity:0.4">\u2014</span>'}</div><div class="sv-card-body"><div class="sv-card-icon">${icon}</div><div class="sv-card-info"><div class="sv-card-name">${esc(meta.name || friendlyName(key))}</div><div class="sv-card-fullname">${esc(meta.fullName || key)}</div></div><div class="sv-card-valbox"><span class="sv-card-val">${esc(currentVal)}</span><span class="sv-card-units">${esc(meta.units || '')}</span></div></div><div class="sv-card-actions"><button class="btn-icon" title="Trend" data-key="${esc(key)}" onclick="hideScadaPopup();openHistory(this.dataset.key || '')"><i class="fas fa-chart-area"></i></button>${meta.isWritable ? `<button class="btn-icon" title="Edit" data-key="${esc(key)}" onclick="hideScadaPopup();openEdit(this.dataset.key || '')"><i class="fas fa-pen"></i></button>` : ''}<button class="btn-icon" title="Properties" data-key="${esc(key)}" onclick="hideScadaPopup();openProperties(this.dataset.key || '')"><i class="fas fa-cog"></i></button></div></div>`;
+    } catch { }
+    content.innerHTML = `<div class="sv-card" style="height:auto"><div class="sv-card-path">${pathHtml || '<span style="opacity:0.4">\u2014</span>'}</div><div class="sv-card-body"><div class="sv-card-icon">${icon}</div><div class="sv-card-info"><div class="sv-card-name">${escapeHtml(meta.name || friendlyName(key))}</div><div class="sv-card-fullname">${escapeHtml(meta.fullName || key)}</div></div><div class="sv-card-valbox"><span class="sv-card-val">${escapeHtml(currentVal)}</span><span class="sv-card-units">${escapeHtml(meta.units || '')}</span></div></div><div class="sv-card-actions"><button class="btn-icon" title="Trend" data-key="${escapeHtml(key)}" onclick="hideScadaPopup();openHistory(this.dataset.key || '')"><i class="fas fa-chart-area"></i></button>${meta.isWritable ? `<button class="btn-icon" title="Edit" data-key="${escapeHtml(key)}" onclick="hideScadaPopup();openEdit(this.dataset.key || '')"><i class="fas fa-pen"></i></button>` : ''}<button class="btn-icon" title="Properties" data-key="${escapeHtml(key)}" onclick="hideScadaPopup();openProperties(this.dataset.key || '')"><i class="fas fa-cog"></i></button></div></div>`;
     const rect = triggerEl.getBoundingClientRect(); popup.style.left = Math.min(rect.right + 8, window.innerWidth - 360) + 'px'; popup.style.top = Math.max(rect.top - 20, 8) + 'px'; popup.style.display = 'block'; popup.classList.add('show');
     setTimeout(() => { const closer = (e: Event) => { if (!popup.contains(e.target as Node)) { hideScadaPopup(); document.removeEventListener('click', closer); } }; document.addEventListener('click', closer); }, 10);
 }
@@ -415,9 +418,10 @@ async function showScadaPopup(key: string, triggerEl: HTMLElement): Promise<void
 function hideScadaPopup(): void { const popup = document.getElementById('scadaPopup'); if (popup) { popup.style.display = 'none'; popup.classList.remove('show'); } }
 
 function initScadaPointDrag(el: HTMLElement, w: IWidget): void {
-    let startX: number, startY: number, startPx: number, startPy: number, dragging = false; const canvas = document.getElementById('dashCanvas')!;
+    let startX: number, startY: number, startPx: number, startPy: number, dragging = false; const canvas = document.getElementById('dashCanvas'); if (!canvas) return;
     el.addEventListener('mousedown', e => {
-        if (!isEditing || (e.target as HTMLElement).closest('.sp-info') || (e.target as HTMLElement).closest('.sp-delete') || (e.target as HTMLElement).closest('.sp-edge-dot')) return;
+        const target = e.target as HTMLElement | null;
+        if (!isEditing || target?.closest('.sp-info') || target?.closest('.sp-delete') || target?.closest('.sp-edge-dot')) return;
         e.preventDefault(); dragging = true; el.classList.add('dragging'); startX = e.clientX; startY = e.clientY; startPx = el.offsetLeft; startPy = el.offsetTop;
         const onMove = (ev: MouseEvent) => { if (!dragging) return; el.style.left = (startPx + (ev.clientX - startX)) + 'px'; el.style.top = (startPy + (ev.clientY - startY)) + 'px'; };
         const onUp = () => {
@@ -425,7 +429,7 @@ function initScadaPointDrag(el: HTMLElement, w: IWidget): void {
             if (w) {
                 const cfg = w.config || {}, anchorId = cfg.anchorSvg;
                 if (anchorId) {
-                    const svgEl = document.querySelector(`.scada-svg-widget[data-wid="${anchorId}"]`) as HTMLElement;
+                    const svgEl = document.querySelector(`.scada-svg-widget[data-wid="${anchorId}"]`) as HTMLElement | null;
                     if (svgEl) {
                         const box = getSvgContentBox(svgEl), edge = cfg.anchorEdge || '', off = centerDotOffset(edge, el.offsetWidth, el.offsetHeight);
                         cfg.posX = (el.offsetLeft + off.x - box.left) / box.width * 100; cfg.posY = (el.offsetTop + off.y - box.top) / box.height * 100; cfg.anchorW = box.width; cfg.anchorH = box.height;
@@ -442,21 +446,21 @@ function initScadaPointDrag(el: HTMLElement, w: IWidget): void {
 function handleSvgFileSelect(input: HTMLInputElement): void {
     if (!input.files?.length) return;
     const reader = new FileReader(); reader.onload = e => {
-        pendingSvgContent = e.target?.result as string; const preview = document.getElementById('svgPreviewThumb'), label = document.getElementById('svgDropLabel');
+        pendingSvgContent = String(e.target?.result ?? ''); const preview = document.getElementById('svgPreviewThumb'), label = document.getElementById('svgDropLabel');
         if (preview) { preview.innerHTML = pendingSvgContent; const svg = preview.querySelector('svg'); if (svg) { svg.style.width = '100%'; svg.style.height = 'auto'; svg.style.maxHeight = '160px'; } preview.classList.remove('hidden'); }
         if (label) label.classList.add('hidden');
     };
     reader.readAsText(input.files[0]);
 }
 
-let drawioCallback: any = null, drawioWindow: Window | null = null, _drawioPending = '', _drawioIsXml = false, _drawioExitAfterSave = false;
+let drawioCallback: ((svg: string) => void) | null = null, drawioWindow: Window | null = null, _drawioPending = '', _drawioIsXml = false, _drawioExitAfterSave = false;
 function openDrawioEditor(svgContent: string, onSave: (svg: string) => void): void {
     drawioCallback = onSave; _drawioPending = ''; _drawioIsXml = false;
     if (svgContent) {
         const trimmed = svgContent.trim();
         if (trimmed.startsWith('<mxfile') || trimmed.startsWith('<mxGraphModel')) { _drawioPending = svgContent; _drawioIsXml = true; }
         else if (trimmed.startsWith('<svg') && svgContent.includes('content=')) {
-            try { const parser = new DOMParser(), doc = parser.parseFromString(svgContent, 'image/svg+xml'), svgEl = doc.querySelector('svg'), diagramXml = svgEl?.getAttribute('content'); if (diagramXml) { _drawioPending = diagramXml; _drawioIsXml = true; } else { _drawioPending = svgContent; } } catch (e) { _drawioPending = svgContent; }
+            try { const parser = new DOMParser(), doc = parser.parseFromString(svgContent, 'image/svg+xml'), svgEl = doc.querySelector('svg'), diagramXml = svgEl?.getAttribute('content'); if (diagramXml) { _drawioPending = diagramXml; _drawioIsXml = true; } else { _drawioPending = svgContent; } } catch { _drawioPending = svgContent; }
         } else { _drawioPending = svgContent; }
     }
     drawioWindow = window.open('https://embed.diagrams.net/?embed=1&ui=dark&spin=1&proto=json&saveAndExit=1&noExitBtn=0&modified=unsavedChanges', '_blank');
@@ -464,7 +468,7 @@ function openDrawioEditor(svgContent: string, onSave: (svg: string) => void): vo
 
 function closeDrawioEditor(): void { if (drawioWindow && !drawioWindow.closed) drawioWindow.close(); drawioWindow = null; drawioCallback = null; }
 
-export function fitWidgetToSvg(w: any): void {
+export function fitWidgetToSvg(w: IWidget): void {
     const cfg = w.config; if (!cfg?.svg) return;
     try {
         const parser = new DOMParser(), doc = parser.parseFromString(cfg.svg, 'image/svg+xml'), svgEl = doc.querySelector('svg'); if (!svgEl) return;
@@ -476,11 +480,11 @@ export function fitWidgetToSvg(w: any): void {
             cfg.baseW = Math.round(svgW / containerW * 1000) / 10; cfg.baseH = Math.round(svgH / containerH * 1000) / 10;
             const zoom = cfg.zoom || 100; cfg.posW = Math.round(cfg.baseW * zoom / 100 * 10) / 10; cfg.posH = Math.round(cfg.baseH * zoom / 100 * 10) / 10;
         }
-    } catch (e) { }
+    } catch { }
 }
 
 function editBackgroundSvg(wid: string): void {
-    const bgWidget = dashboard!.widgets!.find(w => w.id === wid && w.type === 'background-svg'); if (!bgWidget) return;
+    const bgWidget = dashboard?.widgets?.find(w => w.id === wid && w.type === 'background-svg'); if (!bgWidget) return;
     openDrawioEditor(bgWidget.config?.svg || '', newSvg => {
         bgWidget.config = bgWidget.config || {}; bgWidget.config.svg = newSvg; fitWidgetToSvg(bgWidget);
         const old = document.querySelector(`.scada-svg-widget[data-wid="${wid}"]`); if (old) old.remove(); renderBackgroundSvg(bgWidget);
@@ -511,16 +515,16 @@ window.addEventListener('message', function (evt: MessageEvent) {
     }
     else if (msg.event === 'save') { _drawioExitAfterSave = !!msg.exit; target.postMessage(JSON.stringify({ action: 'export', format: 'xmlsvg', border: 0 }), '*'); }
     else if (msg.event === 'export') {
-        let svgContent = msg.data || '';
+        let svgContent: string = msg.data || '';
         if (svgContent.startsWith('data:image/svg+xml;base64,')) {
             try {
                 const base64 = svgContent.split(',')[1];
                 const binString = atob(base64);
                 const bytes = Uint8Array.from(binString, (m) => m.charCodeAt(0));
                 svgContent = new TextDecoder().decode(bytes);
-            } catch (_) { }
+            } catch { }
         }
-        else if (svgContent.startsWith('data:image/svg+xml,')) { try { svgContent = decodeURIComponent(svgContent.split(',')[1]); } catch (_) { } }
+        else if (svgContent.startsWith('data:image/svg+xml,')) { try { svgContent = decodeURIComponent(svgContent.split(',')[1]); } catch { } }
         if (drawioCallback && svgContent) drawioCallback(svgContent);
         if (_drawioExitAfterSave) closeDrawioEditor();
         else target.postMessage(JSON.stringify({ action: 'status', message: 'Saved', modified: false }), '*');
@@ -542,7 +546,7 @@ function parseSvgElementIds(svgContent: string): string[] {
             ids.push(id);
         });
         return [...new Set(ids)].sort();
-    } catch (e) {
+    } catch {
         return [];
     }
 }

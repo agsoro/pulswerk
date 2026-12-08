@@ -87,16 +87,6 @@
     }
     .wtype-card.selected { @apply bg-sky-400/10 border-sky-400; }
 
-    /* Timewindow Components */
-    .tw-tab.active { @apply bg-sky-400/15 text-sky-400; }
-    .tw-preset {
-        @apply py-2 px-2 text-center rounded text-[0.78rem] font-medium cursor-pointer
-               transition-all duration-200 bg-transparent border-0 text-slate-400 hover:bg-white/5;
-    }
-    .tw-preset.active { @apply bg-sky-400/15 text-sky-400 font-semibold; }
-    .tw-dropdown { @apply hidden; }
-    .tw-dropdown.open { @apply block; }
-
     /* Key Picker */
     .key-item {
         @apply flex items-center gap-3 px-3 py-1.5 cursor-pointer transition-colors duration-150
@@ -267,23 +257,6 @@
     }
     .props-table td:first-child { @apply w-[30%] text-slate-400 font-medium; }
     .props-table td:last-child { @apply text-white font-mono; }
-
-    /* Inventory & Latest Value Tables */
-    .lv-table {
-        @apply w-full border-collapse text-left;
-    }
-    .lv-table th {
-        @apply py-3 px-4 text-[0.65rem] uppercase tracking-widest text-slate-500 border-b border-white/5;
-    }
-    .lv-table td {
-        @apply py-3 px-4 text-sm text-slate-300 border-b border-white/[0.03];
-    }
-    .lv-value {
-        @apply font-black text-white;
-    }
-    .lv-units {
-        @apply ml-1 text-[0.65rem] text-slate-500 font-medium;
-    }
 
     /* Schedule Modal */
     .sched-day-row {
@@ -457,9 +430,9 @@ main { overflow-x: hidden; }
 .widget-loading i { font-size: 1.25rem; color: #38bdf8; }
 
 /* Latest values table (dashboard widget) */
-.lv-table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+.lv-table { width: 100%; border-collapse: collapse; text-align: left; font-size: 0.82rem; }
 .lv-table th { text-align: left; padding: 0.5rem 0.75rem; color: #94a3b8; font-size: 0.7rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; border-bottom: 1px solid rgba(255,255,255,0.05); }
-.lv-table td { padding: 0.55rem 0.75rem; border-bottom: 1px solid rgba(255,255,255,0.03); transition: background 0.15s; }
+.lv-table td { padding: 0.55rem 0.75rem; color: #cbd5e1; border-bottom: 1px solid rgba(255,255,255,0.03); transition: background 0.15s; }
 .lv-table tr:hover td { background: rgba(56,189,248,0.03); }
 .lv-table .lv-value { font-weight: 700; color: #00d1d1; font-family: 'Inter', monospace; transition: color 0.3s; }
 .lv-table .lv-units { color: #94a3b8; font-size: 0.75rem; margin-left: 0.25rem; }
@@ -586,7 +559,10 @@ main { overflow-x: hidden; }
 /* SCADA info popup */
 .scada-popup { position: fixed; z-index: 1100; pointer-events: auto; }
 .scada-popup.show { display: block; animation: scadaPopIn 0.2s ease-out; }
-@keyframes scadaPopIn { from { opacity: 0; transform: scale(0.95) translateY(4px); } to { opacity: 1; transform: scale(1) translateY(0); } }
+@keyframes scadaPopIn {
+    from { opacity: 0; transform: translateY(8px) scale(0.96); }
+    to   { opacity: 1; transform: translateY(0) scale(1); }
+}
 .scada-popup-card {
     background: rgba(30,41,59,0.97); backdrop-filter: blur(16px);
     border: 1px solid rgba(255,255,255,0.1); border-radius: 1rem;
@@ -1100,11 +1076,6 @@ main { overflow-x: hidden; }
 .anim-rule-add:hover { border-color: #38bdf8; color: #38bdf8; }
 
 /* ── SVG Element ID Picker / Renamer ─────────────────── */
-@keyframes scadaPopIn {
-    from { opacity: 0; transform: translateY(8px) scale(0.96); }
-    to   { opacity: 1; transform: translateY(0) scale(1); }
-}
-
 .scada-svg-widget.id-picker-mode {
     z-index: 2000 !important;
 }
@@ -1285,37 +1256,4 @@ main { overflow-x: hidden; }
 .animate-slide-up-mobile {
     animation: slideUpMobile 0.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
-
-/* In-app non-blocking toast notifications */
-.pw-toast-container {
-    position: fixed;
-    top: 1rem;
-    right: 1rem;
-    z-index: 9999;
-    display: flex;
-    flex-direction: column;
-    gap: 0.5rem;
-    pointer-events: none;
-    max-width: 90vw;
-}
-
-.pw-toast {
-    pointer-events: auto;
-    background: rgba(15, 23, 42, 0.95);
-    backdrop-filter: blur(12px);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    color: #f8fafc;
-    padding: 0.75rem 1rem;
-    border-radius: 0.75rem;
-    box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.5);
-    font-size: 0.85rem;
-    font-weight: 600;
-    display: flex;
-    align-items: center;
-    gap: 0.6rem;
-    animation: fadeIn 0.2s ease-out;
-}
-.pw-toast.success { border-color: rgba(52, 211, 153, 0.3); color: #34d399; }
-.pw-toast.error { border-color: rgba(248, 113, 113, 0.3); color: #f87171; }
-.pw-toast.info { border-color: rgba(56, 189, 248, 0.3); color: #38bdf8; }
 

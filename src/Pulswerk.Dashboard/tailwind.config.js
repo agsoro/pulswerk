@@ -2,7 +2,6 @@
 module.exports = {
   content: [
     "./**/*.cshtml",
-    "./wwwroot/js/**/*.js",
     "./src/frontend/**/*.{ts,tsx,js,jsx}"
   ],
   darkMode: 'class',

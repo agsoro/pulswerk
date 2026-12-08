@@ -1,8 +1,22 @@
 import { DashboardStore } from './store';
-import { IDashboard } from './types';
+import type { DashboardReorderItem, IDashboard, IWidget, LatestValuesMap, TelemetryKeyMeta, WidgetAnimationRule } from './types';
 import { DashboardService } from './api';
+import { renderAllWidgets, renderTimeseries, appendTimeseriesData } from './widgets';
+import { apiRequest, getCsrfToken } from '../lib/api';
+import { formatTimeAgo, slugify, escapeHtml } from '../lib/format';
+import { notify, confirmAction } from '../lib/notify';
 
-// core.js – Custom dashboard engine (Core Initialization & Polling)
+interface ScadaWindowInterop {
+    initScadaPointDrag?: (el: HTMLElement, w: IWidget) => void;
+    initSvgWidgetDrag?: (el: HTMLElement, w: IWidget) => void;
+    updateAllScadaPoints?: () => Promise<void> | void;
+    updateAllScadaPointsWithData?: (data: LatestValuesMap) => void;
+    updateAllSvgAnimations?: (data?: LatestValuesMap) => Promise<void> | void;
+}
+
+const scadaInterop = (): ScadaWindowInterop => window as unknown as ScadaWindowInterop;
+
+// core.ts – Custom dashboard engine (Core Initialization & Polling)
 export const COLORS = [
     '#38bdf8', '#f59e0b', '#10b981', '#a78bfa', '#f472b6',  // sky, amber, emerald, violet, pink
     '#fb923c', '#34d399', '#60a5fa', '#e879f9', '#fbbf24',  // orange, teal, blue, fuchsia, yellow
@@ -10,25 +24,35 @@ export const COLORS = [
     '#2dd4bf', '#818cf8', '#facc15', '#ec4899', '#14b8a6',  // teal-bright, indigo, yellow-warm, pink-hot, teal-dark
 ];
 
-export const token = () => (document.querySelector('input[name="__RequestVerificationToken"]') as HTMLInputElement)?.value || '';
+export const token = getCsrfToken;
+
 // Legacy api exported for backward compatibility with other files not yet migrated
-export const api = async (handler: string, opts?: any) => { const r = await fetch(`${window.location.pathname}?handler=${handler}`, opts); return r.json(); };
+export const api = async <T = unknown>(handler: string, opts?: RequestInit): Promise<T> => {
+    const method = opts?.method ?? 'GET';
+    const { body, headers, ...rest } = opts ?? {};
+    return apiRequest<T>(`${window.location.pathname}?handler=${handler}`, method, {
+        ...rest,
+        headers,
+        body,
+    });
+};
 
 export function initDashboards(initial: IDashboard | null, editMode: boolean): void {
-    if (initial) { 
-        DashboardStore.dashboard = initial; 
+    if (initial) {
+        DashboardStore.dashboard = initial;
         DashboardStore.isEditing = editMode;
-        showDashboard(); 
-        if (editMode) enterEditMode(); 
+        showDashboard();
+        if (editMode) enterEditMode();
+    } else {
+        loadList();
     }
-    else loadList();
     // Init TW module
     const twContainer = document.getElementById('dashTwContainer');
-    if (twContainer) {
-        DashboardStore.dashTw = (window as any).createTimeWindowSelector(twContainer, {
+    if (twContainer && typeof window.createTimeWindowSelector === 'function') {
+        DashboardStore.dashTw = window.createTimeWindowSelector(twContainer, {
             mode: DashboardStore.dashboard?.timewindow?.mode || 'realtime',
             realtimeMs: DashboardStore.dashboard?.timewindow?.realtimeMs || 3600000,
-            onChange: () => refreshAllWidgets()
+            onChange: () => refreshAllWidgets(),
         });
     }
     // Enter key shortcuts
@@ -41,8 +65,8 @@ let cachedDashList: IDashboard[] = [];
 let isOrganizeMode = false;
 let draggedDashId: string | null = null;
 
-function escAttr(str: string): string {
-    return (str || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+function escJsSingleQuotedAttr(str: string): string {
+    return escapeHtml(str.replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
 }
 
 function normalizeCategory(cat?: string | null): string {
@@ -62,7 +86,7 @@ function populateCategoryDatalist(list: IDashboard[]): void {
     const dl = document.getElementById('dashCategoryOptions');
     if (!dl) return;
     const cats = getOrderedCategories(list);
-    dl.innerHTML = cats.map(c => `<option value="${escAttr(c)}"></option>`).join('');
+    dl.innerHTML = cats.map(c => `<option value="${escapeHtml(c)}"></option>`).join('');
 }
 
 function updateOrganizeButton(): void {
@@ -76,7 +100,7 @@ function updateOrganizeButton(): void {
 }
 
 export function toggleOrganizeMode(): void {
-    if (!(window as any).pwCanEditDashboard) return;
+    if (!window.pwCanEditDashboard) return;
     isOrganizeMode = !isOrganizeMode;
     updateOrganizeButton();
     renderDashList();
@@ -84,7 +108,7 @@ export function toggleOrganizeMode(): void {
 
 async function persistCurrentOrder(categoryOrder?: string[]): Promise<void> {
     const cats = categoryOrder ?? getOrderedCategories(cachedDashList);
-    const items: Array<{ id: string; category: string | null; sortOrder: number }> = [];
+    const items: DashboardReorderItem[] = [];
 
     // Group dashboards in their current order per category and assign sequential sortOrder
     const groups = new Map<string, IDashboard[]>();
@@ -115,7 +139,7 @@ async function persistCurrentOrder(categoryOrder?: string[]): Promise<void> {
         await DashboardService.reorderDashboards(items, cats);
     } catch (err) {
         console.error('Failed to persist dashboard order:', err);
-        if (typeof window.pwToast === 'function') window.pwToast('Failed to save dashboard order.', 'error');
+        notify.error('Failed to save dashboard order.');
     }
 }
 
@@ -193,7 +217,7 @@ export async function renameCategoryPrompt(oldCategory: string): Promise<void> {
         await loadList();
     } catch (err) {
         console.error('Failed to rename category:', err);
-        if (typeof window.pwToast === 'function') window.pwToast('Failed to rename category.', 'error');
+        notify.error('Failed to rename category.');
     }
 }
 
@@ -201,17 +225,20 @@ function renderDashCard(d: IDashboard, idxInCat: number, totalInCat: number, all
     const wc = d.widgets?.length || 0;
     const ago = timeAgo(d.updatedAt || '');
     const isFav = favs.includes(d.id);
-    const canEdit = !!(window as any).pwCanEditDashboard;
+    const canEdit = !!window.pwCanEditDashboard;
     const catKey = normalizeCategory(d.category);
-    const clickAttr = isOrganizeMode ? '' : `onclick="location.href='/plswk/dashboards/${d.id}/${slugify(d.name)}'"`;
-    const dragAttrs = canEdit ? `draggable="true" data-dash-id="${escAttr(d.id)}" data-category="${escAttr(catKey)}"` : `data-dash-id="${escAttr(d.id)}" data-category="${escAttr(catKey)}"`;
+    const dashSlug = slugify(d.name);
+    const clickAttr = isOrganizeMode ? '' : `onclick="location.href='/plswk/dashboards/${d.id}/${dashSlug}'"`;
+    const dragAttrs = canEdit
+        ? `draggable="true" data-dash-id="${escapeHtml(d.id)}" data-category="${escapeHtml(catKey)}"`
+        : `data-dash-id="${escapeHtml(d.id)}" data-category="${escapeHtml(catKey)}"`;
 
     let organizeBar = '';
     if (isOrganizeMode && canEdit) {
         const catOptions = [
             `<option value="" ${!catKey ? 'selected' : ''}>(No category)</option>`,
-            ...allCategories.map(c => `<option value="${escAttr(c)}" ${catKey === c ? 'selected' : ''}>${(window as any).esc(c)}</option>`),
-            `<option value="__new__">+ New category...</option>`
+            ...allCategories.map(c => `<option value="${escapeHtml(c)}" ${catKey === c ? 'selected' : ''}>${escapeHtml(c)}</option>`),
+            `<option value="__new__">+ New category...</option>`,
         ].join('');
 
         organizeBar = `<div class="dash-organize-bar" onclick="event.stopPropagation()">
@@ -231,16 +258,16 @@ function renderDashCard(d: IDashboard, idxInCat: number, totalInCat: number, all
             <div style="width:36px;height:36px;border-radius:10px;background:rgba(56,189,248,0.1);display:flex;align-items:center;justify-content:center;flex-shrink:0">
                 <i class="fas fa-th-large" style="color:#38bdf8;font-size:1rem"></i>
             </div>
-            <div style="flex:1;min-width:0"><div class="dash-card-title">${(window as any).esc(d.name)}</div></div>
-            <button class="btn-icon ${isFav ? 'active' : ''}" onclick="event.stopPropagation(); toggleFavoriteDash('${d.id}')" title="Favorite" style="display:${(window as any).pwCanEditFavorites ? 'flex' : 'none'}">
+            <div style="flex:1;min-width:0"><div class="dash-card-title">${escapeHtml(d.name)}</div></div>
+            <button class="btn-icon ${isFav ? 'active' : ''}" onclick="event.stopPropagation(); toggleFavoriteDash('${d.id}')" title="Favorite" style="display:${window.pwCanEditFavorites ? 'flex' : 'none'}">
                 <i class="${isFav ? 'fas' : 'far'} fa-star" style="color:${isFav ? '#fbbf24' : 'inherit'}"></i>
             </button>
         </div>
-        <div class="dash-card-desc">${(window as any).esc(d.description || 'No description')}</div>
+        <div class="dash-card-desc">${escapeHtml(d.description || 'No description')}</div>
         <div class="dash-card-meta">
             <span><i class="fas fa-puzzle-piece" style="margin-right:0.3rem"></i>${wc} widget${wc !== 1 ? 's' : ''} · ${ago}</span>
             <div class="dash-card-actions" onclick="event.stopPropagation()" style="display:${canEdit ? 'flex' : 'none'}">
-                <button class="btn-ghost btn-sm" onclick="location.href='/plswk/dashboards/${d.id}/${slugify(d.name)}?edit=true'"><i class="fas fa-pen"></i></button>
+                <button class="btn-ghost btn-sm" onclick="location.href='/plswk/dashboards/${d.id}/${dashSlug}?edit=true'"><i class="fas fa-pen"></i></button>
                 <button class="btn-ghost btn-sm btn-danger" onclick="deleteDash('${d.id}')"><i class="fas fa-trash"></i></button>
             </div>
         </div>
@@ -249,7 +276,7 @@ function renderDashCard(d: IDashboard, idxInCat: number, totalInCat: number, all
 }
 
 function bindDashDragAndDrop(container: HTMLElement): void {
-    if (!(window as any).pwCanEditDashboard) return;
+    if (!window.pwCanEditDashboard) return;
 
     const clearDropIndicators = () => {
         container.querySelectorAll('.drag-over-before, .drag-over-after, .drag-over-grid').forEach(el => {
@@ -357,7 +384,8 @@ function bindDashDragAndDrop(container: HTMLElement): void {
 }
 
 function renderDashList(): void {
-    const g = document.getElementById('dashGrid')!, e = document.getElementById('emptyDashboards')!;
+    const g = document.getElementById('dashGrid')!;
+    const e = document.getElementById('emptyDashboards')!;
     if (!cachedDashList || cachedDashList.length === 0) {
         g.style.display = 'none';
         e.style.display = 'flex';
@@ -366,8 +394,8 @@ function renderDashList(): void {
     g.style.display = '';
     e.style.display = 'none';
 
-    const favs = (window as any).pw_fav.get('pw_fav_dashboards');
-    const canEdit = !!(window as any).pwCanEditDashboard;
+    const favs: string[] = window.pw_fav?.get('pw_fav_dashboards') || [];
+    const canEdit = !!window.pwCanEditDashboard;
     const allCategories = getOrderedCategories(cachedDashList);
     const hasCategories = allCategories.length > 0;
 
@@ -388,7 +416,7 @@ function renderDashList(): void {
             key: cat,
             label: cat,
             isNamed: true,
-            items: cachedDashList.filter(d => normalizeCategory(d.category) === cat)
+            items: cachedDashList.filter(d => normalizeCategory(d.category) === cat),
         });
     }
     const uncategorized = cachedDashList.filter(d => !normalizeCategory(d.category));
@@ -397,17 +425,18 @@ function renderDashList(): void {
             key: '',
             label: hasCategories ? 'Other' : 'Dashboards',
             isNamed: false,
-            items: uncategorized
+            items: uncategorized,
         });
     }
 
     g.innerHTML = sections.map((sec) => {
         const catIdx = sec.isNamed ? allCategories.indexOf(sec.key) : -1;
+        const jsCatKey = escJsSingleQuotedAttr(sec.key);
         const headerControls = (isOrganizeMode && canEdit && sec.isNamed)
             ? `<div class="flex items-center gap-1">
-                <button class="btn-ghost btn-sm !px-2 !py-1" onclick="moveCategory('${escAttr(sec.key).replace(/'/g, "\\'")}', -1)" ${catIdx <= 0 ? 'disabled style="opacity:0.35;pointer-events:none"' : ''} title="Move section up"><i class="fas fa-chevron-up text-[0.65rem]"></i></button>
-                <button class="btn-ghost btn-sm !px-2 !py-1" onclick="moveCategory('${escAttr(sec.key).replace(/'/g, "\\'")}', 1)" ${catIdx >= allCategories.length - 1 ? 'disabled style="opacity:0.35;pointer-events:none"' : ''} title="Move section down"><i class="fas fa-chevron-down text-[0.65rem]"></i></button>
-                <button class="btn-ghost btn-sm !px-2 !py-1" onclick="renameCategoryPrompt('${escAttr(sec.key).replace(/'/g, "\\'")}')" title="Rename section"><i class="fas fa-pen text-[0.65rem]"></i></button>
+                <button class="btn-ghost btn-sm !px-2 !py-1" onclick="moveCategory('${jsCatKey}', -1)" ${catIdx <= 0 ? 'disabled style="opacity:0.35;pointer-events:none"' : ''} title="Move section up"><i class="fas fa-chevron-up text-[0.65rem]"></i></button>
+                <button class="btn-ghost btn-sm !px-2 !py-1" onclick="moveCategory('${jsCatKey}', 1)" ${catIdx >= allCategories.length - 1 ? 'disabled style="opacity:0.35;pointer-events:none"' : ''} title="Move section down"><i class="fas fa-chevron-down text-[0.65rem]"></i></button>
+                <button class="btn-ghost btn-sm !px-2 !py-1" onclick="renameCategoryPrompt('${jsCatKey}')" title="Rename section"><i class="fas fa-pen text-[0.65rem]"></i></button>
             </div>`
             : '';
 
@@ -415,12 +444,12 @@ function renderDashList(): void {
             .map((d, idx) => renderDashCard(d, idx, sec.items.length, allCategories, favs))
             .join('');
 
-        return `<section class="dash-category-section" data-category-section="${escAttr(sec.key)}">
+        return `<section class="dash-category-section" data-category-section="${escapeHtml(sec.key)}">
             <div class="dash-category-header">
-                <h3 class="dash-category-title">${(window as any).esc(sec.label)}</h3>
+                <h3 class="dash-category-title">${escapeHtml(sec.label)}</h3>
                 ${headerControls}
             </div>
-            <div class="dash-category-grid" data-category="${escAttr(sec.key)}">
+            <div class="dash-category-grid" data-category="${escapeHtml(sec.key)}">
                 ${cardsHtml}
             </div>
         </section>`;
@@ -430,7 +459,8 @@ function renderDashList(): void {
 }
 
 export async function loadList(): Promise<void> {
-    const pageHeader = document.getElementById('pageHeader'); if (pageHeader) pageHeader.style.display = '';
+    const pageHeader = document.getElementById('pageHeader');
+    if (pageHeader) pageHeader.style.display = '';
     document.getElementById('dashMode')!.style.display = 'none';
     document.getElementById('listMode')!.style.display = '';
     updateOrganizeButton();
@@ -441,14 +471,15 @@ export async function loadList(): Promise<void> {
 }
 
 export function toggleFavoriteDash(id: string): void {
-    let favs = (window as any).pw_fav.get('pw_fav_dashboards');
-    if (favs.includes(id)) favs = favs.filter((x: string) => x !== id);
+    let favs: string[] = window.pw_fav?.get('pw_fav_dashboards') || [];
+    if (favs.includes(id)) favs = favs.filter((x) => x !== id);
     else favs.push(id);
-    (window as any).pw_fav.set('pw_fav_dashboards', favs);
-    
+    window.pw_fav?.set('pw_fav_dashboards', favs);
+
     // Refresh UI
-    if (document.getElementById('listMode')!.style.display !== 'none') renderDashList();
-    else {
+    if (document.getElementById('listMode')!.style.display !== 'none') {
+        renderDashList();
+    } else {
         const btn = document.getElementById('btnFavDash');
         if (btn) {
             const isFav = favs.includes(id);
@@ -465,30 +496,51 @@ export function createDashboard(): void {
     document.getElementById('createModal')!.style.display = 'flex';
     document.getElementById('newDashName')!.focus();
 }
+
 export async function confirmCreate(): Promise<void> {
     const name = (document.getElementById('newDashName') as HTMLInputElement).value.trim();
     if (!name) return;
     const desc = (document.getElementById('newDashDesc') as HTMLInputElement).value;
     const category = (document.getElementById('newDashCategory') as HTMLInputElement | null)?.value.trim() || '';
-    const d = await DashboardService.createDashboard(name, desc, category);
-    location.href = `/plswk/dashboards/${d.id}/${slugify(d.name)}?edit=true`;
+    try {
+        const d = await DashboardService.createDashboard(name, desc, category);
+        location.href = `/plswk/dashboards/${d.id}/${slugify(d.name)}?edit=true`;
+    } catch (err) {
+        console.error('Failed to create dashboard:', err);
+        notify.error('Failed to create dashboard.');
+    }
 }
+
 export async function deleteDash(id: string): Promise<void> {
-    if (!await window.pwConfirm('Delete this dashboard?', 'Delete Dashboard')) return;
-    await DashboardService.deleteDashboard(id);
-    loadList();
+    if (!await confirmAction('Delete this dashboard?', 'Delete Dashboard')) return;
+    try {
+        await DashboardService.deleteDashboard(id);
+        await loadList();
+    } catch (err) {
+        console.error('Failed to delete dashboard:', err);
+        notify.error('Failed to delete dashboard.');
+    }
 }
 
 // ── DASHBOARD VIEW ────────────────────────────────────────────────────────
+function collectRuleKeys(rules: WidgetAnimationRule[] | undefined, target: Set<string>): void {
+    if (!rules) return;
+    for (const r of rules) {
+        if (r.telemetryKeys) r.telemetryKeys.forEach(k => target.add(k));
+        if (r.telemetryKey) target.add(r.telemetryKey);
+    }
+}
+
 export async function showDashboard(): Promise<void> {
-    const pageHeader = document.getElementById('pageHeader'); if (pageHeader) pageHeader.style.display = 'none';
+    const pageHeader = document.getElementById('pageHeader');
+    if (pageHeader) pageHeader.style.display = 'none';
     document.getElementById('listMode')!.style.display = 'none';
     document.getElementById('dashMode')!.style.display = '';
     document.getElementById('dashTitleView')!.textContent = DashboardStore.dashboard!.name;
     (document.getElementById('dashTitle') as HTMLInputElement).value = DashboardStore.dashboard!.name;
     const descView = document.getElementById('dashDescView');
     if (descView) descView.textContent = DashboardStore.dashboard!.description || 'No description';
-    const descInput = document.getElementById('dashDesc') as HTMLInputElement;
+    const descInput = document.getElementById('dashDesc') as HTMLInputElement | null;
     if (descInput) descInput.value = DashboardStore.dashboard!.description || '';
     const catView = document.getElementById('dashCategoryView');
     const catVal = normalizeCategory(DashboardStore.dashboard!.category);
@@ -496,74 +548,66 @@ export async function showDashboard(): Promise<void> {
         catView.textContent = catVal;
         catView.style.display = catVal ? '' : 'none';
     }
-    const sep = document.getElementById('dashBreadcrumbSep'); if (sep) sep.style.display = '';
-    
+    const sep = document.getElementById('dashBreadcrumbSep');
+    if (sep) sep.style.display = '';
+
     // Init favorite star
-    const favs = (window as any).pw_fav.get('pw_fav_dashboards');
+    const favs: string[] = window.pw_fav?.get('pw_fav_dashboards') || [];
     const isFav = favs.includes(DashboardStore.dashboard!.id);
     const btn = document.getElementById('btnFavDash');
     if (btn) {
         btn.classList.toggle('active', isFav);
         btn.querySelector('i')!.className = (isFav ? 'fas' : 'far') + ' fa-star';
         btn.querySelector('i')!.style.color = isFav ? '#fbbf24' : '';
-        btn.style.display = (window as any).pwCanEditFavorites ? 'flex' : 'none';
+        btn.style.display = window.pwCanEditFavorites ? 'flex' : 'none';
     }
     const keysUsed = new Set<string>();
     if (DashboardStore.dashboard?.widgets) {
-        DashboardStore.dashboard.widgets.forEach((w: any) => {
+        DashboardStore.dashboard.widgets.forEach((w: IWidget) => {
             if (w.config?.keys) w.config.keys.forEach((k: string) => keysUsed.add(k));
             if (w.config?.key) keysUsed.add(w.config.key);
-            if (w.config?.rules) {
-                w.config.rules.forEach((r: any) => {
-                    if (r.telemetryKeys) r.telemetryKeys.forEach((k: string) => keysUsed.add(k));
-                    if (r.telemetryKey) keysUsed.add(r.telemetryKey);
-                });
-            }
-            if (w.config?.animationRules) {
-                w.config.animationRules.forEach((r: any) => {
-                    if (r.telemetryKeys) r.telemetryKeys.forEach((k: string) => keysUsed.add(k));
-                    if (r.telemetryKey) keysUsed.add(r.telemetryKey);
-                });
-            }
+            collectRuleKeys(w.config?.rules, keysUsed);
+            collectRuleKeys(w.config?.animationRules, keysUsed);
         });
     }
 
     if (keysUsed.size > 0) {
         try {
             const neededMeta = await DashboardService.fetchAvailableTelemetries(Array.from(keysUsed));
-            const existing = (window as any).allKeys || [];
+            const existing: TelemetryKeyMeta[] = window.allKeys || [];
             const merged = [...existing];
-            neededMeta.forEach((m: any) => {
+            neededMeta.forEach((m) => {
                 if (!merged.some(x => x.key === m.key)) merged.push(m);
             });
-            (window as any).allKeys = merged;
-        } catch (e) { }
+            window.allKeys = merged;
+        } catch {
+            // ignore optional metadata pre-fetch failures
+        }
     }
     initGrid();
     if (DashboardStore.dashboard!.widgets?.length) {
-        (window as any).renderAllWidgets();
+        renderAllWidgets();
         if (DashboardStore.grid && !DashboardStore.isEditing) {
             DashboardStore.grid.setStatic(true);
         }
         setTimeout(() => {
-            if ((window as any).updateAllSvgAnimations) {
-                (window as any).updateAllSvgAnimations();
-            }
+            scadaInterop().updateAllSvgAnimations?.();
         }, 100);
+    } else {
+        document.getElementById('emptyDash')!.style.display = 'flex';
     }
-    else document.getElementById('emptyDash')!.style.display = 'flex';
     startPolling();
 }
 
 export function initGrid(): void {
     if (DashboardStore.grid) DashboardStore.grid.destroy(false);
-    DashboardStore.grid = (window as any).GridStack.init({
+    DashboardStore.grid = window.GridStack.init({
         column: 12,
         columnOpts: { breakpoints: [{ w: 768, c: 1 }] },
         cellHeight: 80,
         margin: 8,
         staticGrid: false,
-        float: true
+        float: true,
     }, '#dashGrid2');
     DashboardStore.grid.on('resizestop', function (_event: Event, el: HTMLElement) {
         const id = el.getAttribute('gs-id');
@@ -576,14 +620,17 @@ export function initGrid(): void {
 export function enterEditMode(): void {
     DashboardStore.isEditing = true;
     if (DashboardStore.grid) { DashboardStore.grid.setStatic(false); }
-    document.getElementById('dashTitle')!.style.display = ''; document.getElementById('dashTitleView')!.style.display = 'none';
+    document.getElementById('dashTitle')!.style.display = '';
+    document.getElementById('dashTitleView')!.style.display = 'none';
     const descInput = document.getElementById('dashDesc');
     const descView = document.getElementById('dashDescView');
     if (descInput) descInput.style.display = '';
     if (descView) descView.style.display = 'none';
     document.getElementById('btnEdit')!.style.display = 'none';
-    document.getElementById('btnSave')!.style.display = ''; document.getElementById('btnCancel')!.style.display = ''; document.getElementById('btnAddWidget')!.style.display = '';
-    document.querySelectorAll('.widget-actions').forEach(e => (e as HTMLElement).style.display = 'flex');
+    document.getElementById('btnSave')!.style.display = '';
+    document.getElementById('btnCancel')!.style.display = '';
+    document.getElementById('btnAddWidget')!.style.display = '';
+    document.querySelectorAll('.widget-actions').forEach(e => { (e as HTMLElement).style.display = 'flex'; });
     document.getElementById('emptyDash')!.style.display = DashboardStore.dashboard!.widgets?.length ? 'none' : 'flex';
     // Raise bg layer above grid so SVG widgets can be dragged
     const bgLayer = document.getElementById('scadaBg');
@@ -591,129 +638,126 @@ export function enterEditMode(): void {
     document.querySelectorAll('.scada-point').forEach(el => {
         el.classList.add('edit-mode');
         const wid = (el as HTMLElement).dataset.wid;
-        const w = DashboardStore.dashboard!.widgets!.find((x: any) => x.id === wid);
-        if (w) (window as any).initScadaPointDrag(el as HTMLElement, w);
+        const w = DashboardStore.dashboard!.widgets!.find((x: IWidget) => x.id === wid);
+        if (w) scadaInterop().initScadaPointDrag?.(el as HTMLElement, w);
     });
     document.querySelectorAll('.scada-svg-widget').forEach(el => {
         el.classList.add('edit-mode');
         const wid = (el as HTMLElement).dataset.wid;
-        const w = DashboardStore.dashboard!.widgets!.find((x: any) => x.id === wid);
-        if (w) (window as any).initSvgWidgetDrag(el as HTMLElement, w);
+        const w = DashboardStore.dashboard!.widgets!.find((x: IWidget) => x.id === wid);
+        if (w) scadaInterop().initSvgWidgetDrag?.(el as HTMLElement, w);
     });
 }
 
-export function cancelEdit(): void { location.href = `/plswk/dashboards/${DashboardStore.dashboard!.id}/${slugify(DashboardStore.dashboard!.name)}`; }
-
-export async function saveDashboard(): Promise<void> {
-    DashboardStore.dashboard!.name = (document.getElementById('dashTitle') as HTMLInputElement).value.trim() || DashboardStore.dashboard!.name;
-    const descInput = document.getElementById('dashDesc') as HTMLInputElement;
-    if (descInput) {
-        DashboardStore.dashboard!.description = descInput.value.trim();
-    }
-    const r = DashboardStore.dashTw ? DashboardStore.dashTw.getRange() : {};
-    DashboardStore.dashboard!.timewindow = { mode: r.mode || 'realtime', realtimeMs: r.realtimeMs || 3600000 };
-    // Sync widget positions from grid
-    const items = DashboardStore.grid.getGridItems();
-    items.forEach((el: HTMLElement) => {
-        const wid = el.getAttribute('gs-id');
-        const w = DashboardStore.dashboard!.widgets!.find((x: any) => x.id === wid);
-        if (w) { w.x = parseInt(el.getAttribute('gs-x') || '0') || 0; w.y = parseInt(el.getAttribute('gs-y') || '0') || 0; w.w = parseInt(el.getAttribute('gs-w') || '6') || 6; w.h = parseInt(el.getAttribute('gs-h') || '4') || 4; }
-    });
-    // Note: scada-point positions are already synced to config by the drag handler's onUp
-    await DashboardService.saveDashboard(DashboardStore.dashboard);
+export function cancelEdit(): void {
     location.href = `/plswk/dashboards/${DashboardStore.dashboard!.id}/${slugify(DashboardStore.dashboard!.name)}`;
 }
 
+export async function saveDashboard(): Promise<void> {
+    DashboardStore.dashboard!.name = (document.getElementById('dashTitle') as HTMLInputElement).value.trim() || DashboardStore.dashboard!.name;
+    const descInput = document.getElementById('dashDesc') as HTMLInputElement | null;
+    if (descInput) {
+        DashboardStore.dashboard!.description = descInput.value.trim();
+    }
+    const r = DashboardStore.dashTw ? DashboardStore.dashTw.getRange() : { mode: 'realtime', realtimeMs: 3600000 };
+    DashboardStore.dashboard!.timewindow = { mode: r.mode || 'realtime', realtimeMs: r.realtimeMs || 3600000 };
+    // Sync widget positions from grid
+    const items: HTMLElement[] = DashboardStore.grid.getGridItems();
+    items.forEach((el: HTMLElement) => {
+        const wid = el.getAttribute('gs-id');
+        const w = DashboardStore.dashboard!.widgets!.find((x: IWidget) => x.id === wid);
+        if (w) {
+            w.x = parseInt(el.getAttribute('gs-x') || '0', 10) || 0;
+            w.y = parseInt(el.getAttribute('gs-y') || '0', 10) || 0;
+            w.w = parseInt(el.getAttribute('gs-w') || '6', 10) || 6;
+            w.h = parseInt(el.getAttribute('gs-h') || '4', 10) || 4;
+        }
+    });
+    // Note: scada-point positions are already synced to config by the drag handler's onUp
+    try {
+        await DashboardService.saveDashboard(DashboardStore.dashboard!);
+        location.href = `/plswk/dashboards/${DashboardStore.dashboard!.id}/${slugify(DashboardStore.dashboard!.name)}`;
+    } catch (err) {
+        console.error('Failed to save dashboard:', err);
+        notify.error('Failed to save dashboard.');
+    }
+}
+
 // ── POLLING ──────────────────────────────────────────────────────────────
-export function startPolling(): void { 
+export function startPolling(): void {
     if (DashboardStore.pollTimer) {
         if (typeof DashboardStore.pollTimer === 'function') {
             DashboardStore.pollTimer(); // unsubscribe
         } else {
             clearInterval(DashboardStore.pollTimer);
         }
-    } 
-    
+    }
+
     if (!DashboardStore.dashboard?.widgets) return;
 
     const allKeys = new Set<string>();
-    DashboardStore.dashboard.widgets.forEach((w: any) => {
+    DashboardStore.dashboard.widgets.forEach((w: IWidget) => {
         if (w.type === 'timeseries' || w.type === 'scada-point') {
             if (w.config?.keys) w.config.keys.forEach((k: string) => allKeys.add(k));
         } else if (w.type === 'background-svg') {
-            if (w.config?.animationRules) {
-                w.config.animationRules.forEach((r: any) => {
-                    if (r.telemetryKeys) r.telemetryKeys.forEach((k: string) => allKeys.add(k));
-                    if (r.telemetryKey) allKeys.add(r.telemetryKey);
-                });
-            }
+            collectRuleKeys(w.config?.animationRules, allKeys);
         }
     });
 
     DashboardStore.pollTimer = DashboardService.listenToLiveUpdates(Array.from(allKeys), (newData) => {
         if (!DashboardStore.dashboard?.widgets) return;
-        
-        DashboardStore.dashboard.widgets.forEach((w: any) => {
+
+        DashboardStore.dashboard.widgets.forEach((w: IWidget) => {
             if (w.type === 'timeseries' && (!DashboardStore.dashTw || DashboardStore.dashTw.mode === 'realtime')) {
-                if ((window as any).appendTimeseriesData) {
-                    (window as any).appendTimeseriesData(w, newData);
-                }
+                appendTimeseriesData(w, newData);
             }
         });
 
-        if ((window as any).updateAllScadaPointsWithData) {
-            (window as any).updateAllScadaPointsWithData(newData);
-        }
-        
-        if ((window as any).updateAllSvgAnimations) {
-            (window as any).updateAllSvgAnimations(newData);
-        }
+        scadaInterop().updateAllScadaPointsWithData?.(newData);
+        scadaInterop().updateAllSvgAnimations?.(newData);
     });
 }
+
 export function refreshAllWidgets(): void {
     if (!DashboardStore.dashboard?.widgets) return;
-    DashboardStore.dashboard.widgets.forEach((w: any) => {
+    DashboardStore.dashboard.widgets.forEach((w: IWidget) => {
         if (w.type === 'timeseries') {
             const body = document.getElementById('wb_' + w.id);
             if (body) {
-                (window as any).renderTimeseries(w, body, w.config || {});
+                renderTimeseries(w, body, w.config || {});
             }
         }
         // LatestValuesWidget and SingleValueWidget handle their own initial fetch in Preact
     });
-    (window as any).updateAllScadaPoints();
-    if ((window as any).updateAllSvgAnimations) {
-        (window as any).updateAllSvgAnimations();
-    }
+    scadaInterop().updateAllScadaPoints?.();
+    scadaInterop().updateAllSvgAnimations?.();
 }
 
 // ── HELPERS ──────────────────────────────────────────────────────────────
 // esc() and friendlyName() are provided by base.js
-export function keyName(key: string): string { const parts = key.split('_'); return parts.length > 2 ? parts.slice(1, -1).join(' ') : key; }
-export function hexToRgba(hex: string, a: number): string { const r = parseInt(hex.slice(1, 3), 16), g = parseInt(hex.slice(3, 5), 16), b = parseInt(hex.slice(5, 7), 16); return `rgba(${r},${g},${b},${a})`; }
+export function keyName(key: string): string {
+    const parts = key.split('_');
+    return parts.length > 2 ? parts.slice(1, -1).join(' ') : key;
+}
+
+export function hexToRgba(hex: string, a: number): string {
+    const r = parseInt(hex.slice(1, 3), 16);
+    const g = parseInt(hex.slice(3, 5), 16);
+    const b = parseInt(hex.slice(5, 7), 16);
+    return `rgba(${r},${g},${b},${a})`;
+}
+
 export function timeAgo(isoStr: string): string {
-    if (!isoStr) return '';
-    const diff = Date.now() - new Date(isoStr).getTime();
-    if (diff < 60000) return 'just now';
-    if (diff < 3600000) return Math.floor(diff / 60000) + ' min ago';
-    if (diff < 86400000) return Math.floor(diff / 3600000) + ' hr ago';
-    return Math.floor(diff / 86400000) + ' days ago';
+    return isoStr ? formatTimeAgo(isoStr) : '';
 }
 
-export function slugify(text: string): string {
-    return text.toString().toLowerCase()
-        .replace(/\s+/g, '-')           // Replace spaces with -
-        .replace(/[^\w\-]+/g, '')       // Remove all non-word chars
-        .replace(/\-\-+/g, '-')         // Replace multiple - with single -
-        .replace(/^-+/, '')             // Trim - from start of text
-        .replace(/-+$/, '');            // Trim - from end of text
-}
+export { slugify };
 
-export function updateHistoryLiveValue(key: string, value: any): void {
-    if (typeof (window as any).currentHistoryKey !== 'undefined' && (window as any).currentHistoryKey === key) {
+export function updateHistoryLiveValue(key: string, value: string | number): void {
+    if (typeof window.currentHistoryKey !== 'undefined' && window.currentHistoryKey === key) {
         const hlv = document.getElementById('chartLiveValue');
         if (hlv && document.getElementById('historyModal')?.style.display === 'flex') {
-            hlv.textContent = value;
+            hlv.textContent = String(value);
         }
     }
 }
@@ -723,7 +767,7 @@ Object.assign(window, {
     initDashboards, loadList, toggleFavoriteDash, createDashboard, confirmCreate, deleteDash,
     toggleOrganizeMode, moveDashInCategory, setDashCategory, moveCategory, renameCategoryPrompt,
     showDashboard, initGrid, enterEditMode, cancelEdit, saveDashboard, startPolling, refreshAllWidgets,
-    keyName, hexToRgba, timeAgo, slugify, updateHistoryLiveValue, api, token, COLORS, DashboardStore, DashboardService
+    keyName, hexToRgba, timeAgo, slugify, updateHistoryLiveValue, api, token, COLORS, DashboardStore, DashboardService,
 });
 
 // Deprecated Global Accessors (to be removed once all files use DashboardStore directly)
@@ -739,5 +783,5 @@ Object.defineProperties(window, {
     activeKeyOrder: { get: () => DashboardStore.activeKeyOrder, set: (v) => { DashboardStore.activeKeyOrder = v; }, configurable: true },
     isKeySelectorOpen: { get: () => DashboardStore.isKeySelectorOpen, set: (v) => { DashboardStore.isKeySelectorOpen = v; }, configurable: true },
     dashTw: { get: () => DashboardStore.dashTw, set: (v) => { DashboardStore.dashTw = v; }, configurable: true },
-    pendingRenders: { get: () => DashboardStore.pendingRenders, set: (_v) => { /* noop */ }, configurable: true }
+    pendingRenders: { get: () => DashboardStore.pendingRenders, set: (_v) => { /* noop */ }, configurable: true },
 });

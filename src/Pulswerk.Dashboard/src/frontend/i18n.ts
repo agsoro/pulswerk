@@ -1,5 +1,8 @@
-// @ts-nocheck
-const TRANSLATIONS: Record<string, Record<string, string>> = {
+export type Language = 'en' | 'de';
+export type TranslationDict = Record<string, string>;
+export type TranslationParams = Record<string, string | number> | ReadonlyArray<string | number>;
+
+const TRANSLATIONS: Record<Language, TranslationDict> = {
     'en': {
         'nav_home': 'Home',
         'nav_dashboards': 'Dashboards',
@@ -716,58 +719,92 @@ const TRANSLATIONS: Record<string, Record<string, string>> = {
     }
 };
 
+let activeLang: Language = 'en';
 let currentLang: string = 'en';
+
+function isLanguage(lang: string | null | undefined): lang is Language {
+    return lang === 'en' || lang === 'de';
+}
+
+function syncGlobalLang(lang: Language): void {
+    activeLang = lang;
+    currentLang = lang;
+    if (typeof window !== 'undefined') {
+        window.currentLang = lang;
+    }
+}
 
 function initI18n(lang?: string): void {
     const saved = localStorage.getItem('plswk_lang');
-    if (saved && TRANSLATIONS[saved]) {
-        currentLang = saved;
-    } else if (lang && TRANSLATIONS[lang]) {
-        currentLang = lang;
+    if (isLanguage(saved)) {
+        syncGlobalLang(saved);
+    } else if (isLanguage(lang)) {
+        syncGlobalLang(lang);
     } else {
         const browserLang = navigator.language.split('-')[0];
-        if (TRANSLATIONS[browserLang]) currentLang = browserLang;
+        if (isLanguage(browserLang)) {
+            syncGlobalLang(browserLang);
+        } else {
+            syncGlobalLang(activeLang);
+        }
     }
     applyTranslations();
 }
 
 function setLanguage(lang: string): void {
-    if (!TRANSLATIONS[lang]) return;
-    currentLang = lang;
+    if (!isLanguage(lang)) return;
+    syncGlobalLang(lang);
     localStorage.setItem('plswk_lang', lang);
     applyTranslations();
 }
 
-function t(key: string): string {
+function getLanguage(): Language {
+    return activeLang;
+}
+
+function t(key: string, params?: TranslationParams): string {
     if (!key) return '';
-    return (TRANSLATIONS[currentLang] && TRANSLATIONS[currentLang][key]) || key;
+    let value = TRANSLATIONS[activeLang]?.[key] ?? key;
+    if (params !== undefined) {
+        if (Array.isArray(params)) {
+            params.forEach((param, idx) => {
+                value = value.replace(new RegExp(`\\{${idx}\\}`, 'g'), String(param));
+            });
+        } else {
+            for (const [paramKey, paramVal] of Object.entries(params)) {
+                value = value.replace(new RegExp(`\\{${paramKey}\\}`, 'g'), String(paramVal));
+            }
+        }
+    }
+    return value;
 }
 
 function applyTranslations(): void {
-    document.querySelectorAll('[data-i18n]').forEach(el => {
-        const key = (el as HTMLElement).dataset.i18n;
+    document.querySelectorAll<HTMLElement>('[data-i18n]').forEach(el => {
+        const key = el.dataset.i18n;
         if (!key) return;
-        if (el.tagName === 'INPUT' && ((el as HTMLInputElement).type === 'text' || (el as HTMLInputElement).type === 'search')) {
-            (el as HTMLInputElement).placeholder = t(key);
+        if (el instanceof HTMLInputElement && (el.type === 'text' || el.type === 'search')) {
+            el.placeholder = t(key);
         } else {
             el.textContent = t(key);
         }
     });
-    document.querySelectorAll('[data-i18n-title]').forEach(el => {
-        const titleKey = (el as HTMLElement).dataset.i18nTitle;
+    document.querySelectorAll<HTMLElement>('[data-i18n-title]').forEach(el => {
+        const titleKey = el.dataset.i18nTitle;
         if (titleKey) el.title = t(titleKey);
     });
 
     // Highlight active language button
-    document.querySelectorAll('[id^="lang-"]').forEach(btn => {
+    document.querySelectorAll<HTMLElement>('[id^="lang-"]').forEach(btn => {
         const lang = btn.id.replace('lang-', '');
         btn.classList.toggle('active', lang === currentLang);
     });
 }
 
-(window as any).initI18n = initI18n;
-(window as any).setLanguage = setLanguage;
-(window as any).t = t;
-(window as any).applyTranslations = applyTranslations;
+window.currentLang = currentLang;
+window.initI18n = initI18n;
+window.setLanguage = setLanguage;
+window.t = t;
+window.applyTranslations = applyTranslations;
 
-export { initI18n, setLanguage, t, applyTranslations, currentLang };
+export { initI18n, setLanguage, getLanguage, t, applyTranslations, currentLang };

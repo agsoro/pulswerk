@@ -1,27 +1,31 @@
 import { DashboardStore } from './store';
-import { IWidget, IWidgetConfig } from './types';
+import type { IWidget, IWidgetConfig, LatestValuesMap, TelemetryKeyMeta } from './types';
 import { DashboardService } from './api';
 import { transformToChartSeries, calculateYAxisConstraints } from './transformers';
-import { COLORS } from './core';
+import { COLORS, hexToRgba } from './core';
+import { escapeHtml, formatNumber } from '../lib/format';
 import { h, render } from 'preact';
 import { LatestValuesWidget } from './components/LatestValuesWidget';
 import { SingleValueWidget } from './components/SingleValueWidget';
+import { renderBackgroundSvg, renderScadaPoint } from './scada';
 
 // widgets.ts – Widget rendering and data fetching
 // ── WIDGET RENDERING ─────────────────────────────────────────────────────
 export function renderAllWidgets(): void {
     if (DashboardStore.grid) {
         DashboardStore.grid.batchUpdate();
-        DashboardStore.grid.removeAll(); 
+        DashboardStore.grid.removeAll();
     }
     DashboardStore.charts = {};
-    const bgLayer = document.getElementById('scadaBg'); if (bgLayer) bgLayer.innerHTML = '';
-    const ptLayer = document.getElementById('scadaPoints'); if (ptLayer) ptLayer.innerHTML = '';
-    
+    const bgLayer = document.getElementById('scadaBg');
+    if (bgLayer) bgLayer.innerHTML = '';
+    const ptLayer = document.getElementById('scadaPoints');
+    if (ptLayer) ptLayer.innerHTML = '';
+
     if (DashboardStore.dashboard && DashboardStore.dashboard.widgets) {
         DashboardStore.dashboard.widgets.forEach((w: IWidget) => {
-            if (w.type === 'background-svg') (window as any).renderBackgroundSvg(w);
-            else if (w.type === 'scada-point') (window as any).renderScadaPoint(w);
+            if (w.type === 'background-svg') renderBackgroundSvg(w);
+            else if (w.type === 'scada-point') renderScadaPoint(w);
             else addWidgetToGrid(w);
         });
     }
@@ -30,20 +34,27 @@ export function renderAllWidgets(): void {
     }
 }
 
-const WTYPE_ICONS: Record<string, string> = { 'timeseries': 'fa-chart-line', 'latest-values': 'fa-table', 'single-value': 'fa-digital-tachograph', 'scada-point': 'fa-map-pin', 'background-svg': 'fa-drafting-compass' };
+const WTYPE_ICONS: Record<string, string> = {
+    'timeseries': 'fa-chart-line',
+    'latest-values': 'fa-table',
+    'single-value': 'fa-digital-tachograph',
+    'scada-point': 'fa-map-pin',
+    'background-svg': 'fa-drafting-compass',
+};
 
 export function addWidgetToGrid(w: IWidget): void {
     const emptyDash = document.getElementById('emptyDash');
     if (emptyDash) emptyDash.style.display = 'none';
-    
+
     const el = document.createElement('div');
     el.className = 'grid-stack-item';
     const icon = WTYPE_ICONS[w.type] || 'fa-puzzle-piece';
-    
+    const translatedTitle = typeof window.t === 'function' ? window.t(w.title || '') : (w.title || '');
+
     el.innerHTML = `<div class="grid-stack-item-content">
         <div class="widget-header">
             <i class="fas ${icon} widget-type-icon"></i>
-            <span class="widget-title">${(window as any).esc((window as any).t(w.title || ''))}</span>
+            <span class="widget-title">${escapeHtml(translatedTitle)}</span>
             <div class="widget-actions" style="display:${DashboardStore.isEditing ? 'flex' : 'none'}">
                 <button title="Configure" onclick="editWidget('${w.id}')"><i class="fas fa-cog"></i></button>
                 <button title="Duplicate" onclick="duplicateWidget('${w.id}')"><i class="fas fa-copy"></i></button>
@@ -52,7 +63,7 @@ export function addWidgetToGrid(w: IWidget): void {
         </div>
         <div class="widget-body" id="wb_${w.id}"></div>
     </div>`;
-    
+
     el.setAttribute('gs-id', w.id);
     el.setAttribute('gs-x', String(w.x !== undefined ? w.x : 0));
     el.setAttribute('gs-y', String(w.y !== undefined ? w.y : 0));
@@ -89,7 +100,7 @@ export function getEnabledGranularities(durationMs: number): { hour: boolean; da
         hour: hourBars >= 2 && hourBars <= 400,
         day: dayBars >= 2 && dayBars <= 400,
         month: monthBars >= 2 && monthBars <= 400,
-        year: yearBars >= 2 && yearBars <= 400
+        year: yearBars >= 2 && yearBars <= 400,
     };
 
     // Guarantee at least one enabled granularity
@@ -98,16 +109,14 @@ export function getEnabledGranularities(durationMs: number): { hour: boolean; da
             enabled.hour = true;
         } else if (durationMs > 400 * YEAR_MS) {
             enabled.year = true;
+        } else if (durationMs < 2 * DAY_MS) {
+            enabled.hour = true;
+        } else if (durationMs < 2 * MONTH_MS) {
+            enabled.day = true;
+        } else if (durationMs < 2 * YEAR_MS) {
+            enabled.month = true;
         } else {
-            if (durationMs < 2 * DAY_MS) {
-                enabled.hour = true;
-            } else if (durationMs < 2 * MONTH_MS) {
-                enabled.day = true;
-            } else if (durationMs < 2 * YEAR_MS) {
-                enabled.month = true;
-            } else {
-                enabled.year = true;
-            }
+            enabled.year = true;
         }
     }
 
@@ -132,7 +141,7 @@ export function alignTimestampToGranularity(ts: number, granularity: string): nu
 
 export function changeBarGranularity(widgetId: string, granularity: string): void {
     const widgets = DashboardStore.dashboard?.widgets || [];
-    const w = widgets.find((widget: any) => widget.id === widgetId);
+    const w = widgets.find((widget: IWidget) => widget.id === widgetId);
     if (w) {
         w.config = w.config || {};
         w.config.barGranularity = granularity;
@@ -142,7 +151,7 @@ export function changeBarGranularity(widgetId: string, granularity: string): voi
 
 export function changeBarMode(widgetId: string, mode: string): void {
     const widgets = DashboardStore.dashboard?.widgets || [];
-    const w = widgets.find((widget: any) => widget.id === widgetId);
+    const w = widgets.find((widget: IWidget) => widget.id === widgetId);
     if (w) {
         w.config = w.config || {};
         w.config.barMode = mode;
@@ -153,7 +162,10 @@ export function changeBarMode(widgetId: string, mode: string): void {
 export async function renderTimeseries(w: IWidget, body: HTMLElement | null, cfg: IWidgetConfig): Promise<void> {
     if (!body) return;
     const keys = cfg.keys || [];
-    if (!keys.length) { body.innerHTML = '<div class="empty-state" style="padding:1rem"><p style="font-size:0.8rem">No keys configured</p></div>'; return; }
+    if (!keys.length) {
+        body.innerHTML = '<div class="empty-state" style="padding:1rem"><p style="font-size:0.8rem">No keys configured</p></div>';
+        return;
+    }
 
     // Guard against overlapping async renders for the same widget
     if (DashboardStore.pendingRenders.has(w.id)) return;
@@ -185,26 +197,26 @@ export async function renderTimeseries(w: IWidget, body: HTMLElement | null, cfg
         alignedStartTs = alignTimestampToGranularity(startTs, activeGranularity!);
     }
 
-    let data: any;
-    try { 
-        data = await DashboardService.fetchWidgetData(keys, alignedStartTs, endTs, activeGranularity, activeMode); 
-    } catch (e) { 
-        DashboardStore.pendingRenders.delete(w.id); 
-        return; 
+    let data: Record<string, unknown>;
+    try {
+        data = await DashboardService.fetchWidgetData(keys, alignedStartTs, endTs, activeGranularity, activeMode);
+    } catch {
+        DashboardStore.pendingRenders.delete(w.id);
+        return;
     }
     DashboardStore.pendingRenders.delete(w.id);
 
-    const many = keys.length > 5;  // threshold for "dense" chart mode
+    const many = keys.length > 5; // threshold for "dense" chart mode
     const isStacked = !!cfg.stacked;
-    
-    const allKeysMeta = (window as any).allKeys || [];
+
+    const allKeysMeta: TelemetryKeyMeta[] = window.allKeys || [];
     const { series, usedColors } = transformToChartSeries(
-        data, 
-        keys, 
-        allKeysMeta, 
-        COLORS, 
+        data,
+        keys,
+        allKeysMeta,
+        COLORS,
         isStacked,
-        (window as any).friendlyName,
+        window.friendlyName,
         isBar,
         activeGranularity
     );
@@ -214,11 +226,11 @@ export async function renderTimeseries(w: IWidget, body: HTMLElement | null, cfg
     const isRealtime = !DashboardStore.dashTw || DashboardStore.dashTw.mode === 'realtime';
     const realtimeMs = DashboardStore.dashTw ? DashboardStore.dashTw.realtimeMs : 3600000;
 
-    const xaxisConfig: any = {
+    const xaxisConfig: Record<string, unknown> = {
         type: 'datetime',
         labels: { datetimeUTC: false, style: { colors: '#64748b', fontSize: '10px' } },
         axisBorder: { show: false },
-        axisTicks: { show: false }
+        axisTicks: { show: false },
     };
 
     if (isRealtime) {
@@ -241,13 +253,13 @@ export async function renderTimeseries(w: IWidget, body: HTMLElement | null, cfg
                 existingChart.updateOptions({
                     xaxis: xaxisConfig,
                     yaxis: yAxisOpts,
-                    series: series
+                    series: series,
                 }, true, true);
                 return;
             }
             // Chart container was destroyed or it's a bar chart – clean up and recreate
             existingChart.destroy();
-        } catch (e) { /* destroyed chart, ignore */ }
+        } catch { /* destroyed chart, ignore */ }
         delete DashboardStore.charts[w.id];
     }
 
@@ -258,24 +270,24 @@ export async function renderTimeseries(w: IWidget, body: HTMLElement | null, cfg
         const btnClass = (g: string) => {
             const isActive = activeGranularity === g;
             const isGEnabled = enabled[g as keyof typeof enabled];
-            let cls = "px-2.5 py-0.5 text-[10px] font-semibold rounded-md transition-all ";
+            let cls = 'px-2.5 py-0.5 text-[10px] font-semibold rounded-md transition-all ';
             if (!isGEnabled) {
-                cls += "text-slate-600 opacity-25 cursor-not-allowed pointer-events-none border border-transparent";
+                cls += 'text-slate-600 opacity-25 cursor-not-allowed pointer-events-none border border-transparent';
             } else if (isActive) {
-                cls += "bg-sky-500/10 text-sky-400 border border-sky-500/20 shadow-sm shadow-sky-500/5";
+                cls += 'bg-sky-500/10 text-sky-400 border border-sky-500/20 shadow-sm shadow-sky-500/5';
             } else {
-                cls += "text-slate-400 hover:text-slate-200 cursor-pointer border border-transparent";
+                cls += 'text-slate-400 hover:text-slate-200 cursor-pointer border border-transparent';
             }
             return cls;
         };
 
         const modeBtnClass = (m: string) => {
             const isActive = activeMode === m;
-            let cls = "px-2.5 py-0.5 text-[10px] font-semibold rounded-md transition-all ";
+            let cls = 'px-2.5 py-0.5 text-[10px] font-semibold rounded-md transition-all ';
             if (isActive) {
-                cls += "bg-sky-500/10 text-sky-400 border border-sky-500/20 shadow-sm shadow-sky-500/5";
+                cls += 'bg-sky-500/10 text-sky-400 border border-sky-500/20 shadow-sm shadow-sky-500/5';
             } else {
-                cls += "text-slate-400 hover:text-slate-200 cursor-pointer border border-transparent";
+                cls += 'text-slate-400 hover:text-slate-200 cursor-pointer border border-transparent';
             }
             return cls;
         };
@@ -314,7 +326,7 @@ export async function renderTimeseries(w: IWidget, body: HTMLElement | null, cfg
     }
 
     // ── Chart config adapts to series count ─────────────────────────
-    const options: any = {
+    const options: Record<string, unknown> = {
         series: series,
         chart: {
             type: isBar ? 'bar' : 'area',
@@ -333,22 +345,23 @@ export async function renderTimeseries(w: IWidget, body: HTMLElement | null, cfg
         },
         fill: isBar ? {
             type: 'solid',
-            opacity: 0.85
+            opacity: 0.85,
         } : {
             type: 'gradient',
             gradient: {
-                shadeIntensity: 1, 
-                opacityFrom: many ? 0.08 : 0.45, 
+                shadeIntensity: 1,
+                opacityFrom: many ? 0.08 : 0.45,
                 opacityTo: 0.05,
-                stops: [0, 90, 100]
-            }
+                stops: [0, 90, 100],
+            },
         },
         dataLabels: { enabled: false },
         grid: {
-            show: true, borderColor: 'rgba(255,255,255,0.05)',
+            show: true,
+            borderColor: 'rgba(255,255,255,0.05)',
             xaxis: { lines: { show: false } },
             yaxis: { lines: { show: true } },
-            padding: { top: 0, right: 0, bottom: 12, left: 10 }
+            padding: { top: 0, right: 0, bottom: 12, left: 10 },
         },
         xaxis: xaxisConfig,
         yaxis: yAxisOpts,
@@ -357,36 +370,39 @@ export async function renderTimeseries(w: IWidget, body: HTMLElement | null, cfg
                 y: 0,
                 borderColor: 'rgba(148,163,184,0.35)',
                 strokeDashArray: 0,
-                label: { show: false }
-            }]
+                label: { show: false },
+            }],
         },
         legend: {
-            show: cfg.showLegend !== false, position: 'top', horizontalAlign: 'right',
+            show: cfg.showLegend !== false,
+            position: 'top',
+            horizontalAlign: 'right',
             fontSize: many ? '10px' : '11px',
             labels: { colors: '#94a3b8' },
             markers: { width: many ? 6 : 8, height: many ? 6 : 8, radius: 12 },
             itemMargin: { horizontal: many ? 4 : 8, vertical: 1 },
         },
         tooltip: {
-            theme: 'dark', x: { format: 'dd MMM HH:mm:ss' },
-            y: { formatter: (v: any) => (window as any).formatNumber(v, 2) },
-        }
+            theme: 'dark',
+            x: { format: 'dd MMM HH:mm:ss' },
+            y: { formatter: (v: number | string | null | undefined) => formatNumber(v, 2) },
+        },
     };
 
     if (isBar) {
         options.plotOptions = {
             bar: {
                 columnWidth: '75%',
-                borderRadius: 4
-            }
+                borderRadius: 4,
+            },
         };
     }
 
     requestAnimationFrame(() => {
         const chartEl = document.getElementById('chart_' + w.id);
-        if (!chartEl) return;  // safety: body may have been replaced by another widget
-        const chart = new (window as any).ApexCharts(chartEl, options);
-        DashboardStore.charts[w.id] = chart;  // register BEFORE render to prevent concurrent creation
+        if (!chartEl) return; // safety: body may have been replaced by another widget
+        const chart = new window.ApexCharts(chartEl, options);
+        DashboardStore.charts[w.id] = chart; // register BEFORE render to prevent concurrent creation
         chart.render().then(() => {
             setTimeout(() => {
                 chart.windowResize?.();
@@ -396,20 +412,41 @@ export async function renderTimeseries(w: IWidget, body: HTMLElement | null, cfg
                 chart.windowResize?.();
                 window.dispatchEvent(new Event('resize'));
             }, 500);
-        }).catch((e: any) => {
+        }).catch((e: unknown) => {
             console.error('Chart render failed for', w.id, e);
             delete DashboardStore.charts[w.id];
         });
     });
 }
 
-export function appendTimeseriesData(w: IWidget, newData: Record<string, string>): void {
+interface ChartPoint {
+    x: number;
+    y: number;
+}
+
+function normalizeChartPoint(p: unknown): ChartPoint | null {
+    if (!p || typeof p !== 'object') return null;
+    if (Array.isArray(p) && p.length >= 2) {
+        const x = Number(p[0]);
+        const y = Number(p[1]);
+        return !isNaN(x) && !isNaN(y) ? { x, y } : null;
+    }
+    const rec = p as { x?: unknown; y?: unknown };
+    if (rec.x !== undefined && rec.y !== undefined) {
+        const x = Number(rec.x);
+        const y = Number(rec.y);
+        return !isNaN(x) && !isNaN(y) ? { x, y } : null;
+    }
+    return null;
+}
+
+export function appendTimeseriesData(w: IWidget, newData: LatestValuesMap): void {
     const chart = DashboardStore.charts[w.id];
     if (!chart) return;
-    
+
     const cfg = w.config || {};
     if (cfg.chartType === 'bar') return;
-    
+
     const keys = cfg.keys || [];
     if (!keys.length) return;
 
@@ -420,24 +457,16 @@ export function appendTimeseriesData(w: IWidget, newData: Record<string, string>
     const now = Date.now();
     const cutoff = now - realtimeMs;
 
-    const currentSeries = chart.w?.config?.series || [];
+    const currentSeries: Array<{ name?: string; data?: unknown[] }> = chart.w?.config?.series || [];
 
     const updatedSeries = keys.map((key, i) => {
         const existing = currentSeries[i] || { name: key, data: [] };
-        let points: { x: number, y: number }[] = [];
-        
+        let points: ChartPoint[] = [];
+
         if (Array.isArray(existing.data)) {
-            points = existing.data.map((p: any) => {
-                if (p && typeof p === 'object') {
-                    if (p.x !== undefined && p.y !== undefined) {
-                        return { x: Number(p.x), y: Number(p.y) };
-                    }
-                    if (Array.isArray(p) && p.length >= 2) {
-                        return { x: Number(p[0]), y: Number(p[1]) };
-                    }
-                }
-                return null;
-            }).filter((p: any) => p !== null && !isNaN(p.x) && !isNaN(p.y));
+            points = existing.data
+                .map(normalizeChartPoint)
+                .filter((p): p is ChartPoint => p !== null);
         }
 
         if (newData[key] !== undefined) {
@@ -449,12 +478,12 @@ export function appendTimeseriesData(w: IWidget, newData: Record<string, string>
         }
 
         if (isRealtime) {
-            points = points.filter((p: any) => p.x >= cutoff);
+            points = points.filter(p => p.x >= cutoff);
         }
 
         return {
             name: existing.name || key,
-            data: points
+            data: points,
         };
     });
 
@@ -466,8 +495,11 @@ export function appendTimeseriesData(w: IWidget, newData: Record<string, string>
 export async function renderLatestValues(_w: IWidget, body: HTMLElement | null, cfg: IWidgetConfig): Promise<void> {
     if (!body) return;
     const keys = cfg.keys || [];
-    if (!keys.length) { body.innerHTML = '<div class="empty-state" style="padding:1rem"><p style="font-size:0.8rem">No keys configured</p></div>'; return; }
-    const allKeysMeta = (window as any).allKeys || [];
+    if (!keys.length) {
+        body.innerHTML = '<div class="empty-state" style="padding:1rem"><p style="font-size:0.8rem">No keys configured</p></div>';
+        return;
+    }
+    const allKeysMeta: TelemetryKeyMeta[] = window.allKeys || [];
     render(h(LatestValuesWidget, { keys, allKeysMeta }), body);
 }
 
@@ -478,8 +510,12 @@ export async function updateLatestValues(_w: IWidget, _cfg: IWidgetConfig): Prom
 export async function renderSingleValue(w: IWidget, body: HTMLElement | null, cfg: IWidgetConfig): Promise<void> {
     if (!body) return;
     const key = cfg.key || (cfg.keys?.[0]) || '';
-    if (!key) { body.innerHTML = `<div class="empty-state" style="padding:1rem"><p style="font-size:0.8rem">${(window as any).t('no_key')}</p></div>`; return; }
-    const allKeysMeta = (window as any).allKeys || [];
+    if (!key) {
+        const noKeyLabel = typeof window.t === 'function' ? window.t('no_key') : 'No key configured';
+        body.innerHTML = `<div class="empty-state" style="padding:1rem"><p style="font-size:0.8rem">${escapeHtml(noKeyLabel)}</p></div>`;
+        return;
+    }
+    const allKeysMeta: TelemetryKeyMeta[] = window.allKeys || [];
     render(h(SingleValueWidget, { widgetId: w.id, keyName: key, allKeysMeta }), body);
 }
 
@@ -489,13 +525,18 @@ export async function updateSingleValue(_w: IWidget, _cfg: IWidgetConfig): Promi
 
 export function miniSparkSvg(val: number, color: string): string {
     // Tiny inline spark indicator
-    const h = 16, w = 32;
-    return `<svg width="${w}" height="${h}" style="vertical-align:middle"><rect x="0" y="${h / 4}" width="${w}" height="${h / 2}" rx="2" fill="${(window as any).hexToRgba(color, 0.15)}"/><rect x="0" y="${h / 4}" width="${Math.min(w, Math.max(4, w * Math.abs(val % 100) / 100))}" height="${h / 2}" rx="2" fill="${color}" opacity="0.6"/></svg>`;
+    const hVal = 16;
+    const w = 32;
+    return `<svg width="${w}" height="${hVal}" style="vertical-align:middle"><rect x="0" y="${hVal / 4}" width="${w}" height="${hVal / 2}" rx="2" fill="${hexToRgba(color, 0.15)}"/><rect x="0" y="${hVal / 4}" width="${Math.min(w, Math.max(4, (w * Math.abs(val % 100)) / 100))}" height="${hVal / 2}" rx="2" fill="${color}" opacity="0.6"/></svg>`;
 }
 
 export function getTimeRange(): { startTs: number; endTs: number } {
-    if (!DashboardStore.dashTw) { const now = Date.now(); return { startTs: now - 3600000, endTs: now }; }
-    const r = DashboardStore.dashTw.getRange(); return { startTs: r.startTs, endTs: r.endTs };
+    if (!DashboardStore.dashTw) {
+        const now = Date.now();
+        return { startTs: now - 3600000, endTs: now };
+    }
+    const r = DashboardStore.dashTw.getRange();
+    return { startTs: r.startTs, endTs: r.endTs };
 }
 
 // Keep exporting globally for older scripts and Razor pages until they are converted to ES Modules
@@ -503,5 +544,5 @@ Object.assign(window, {
     renderAllWidgets, addWidgetToGrid, renderWidgetContent, renderTimeseries, appendTimeseriesData,
     renderLatestValues, updateLatestValues, renderSingleValue, updateSingleValue,
     miniSparkSvg, getTimeRange,
-    getEnabledGranularities, alignTimestampToGranularity, changeBarGranularity, changeBarMode
+    getEnabledGranularities, alignTimestampToGranularity, changeBarGranularity, changeBarMode,
 });

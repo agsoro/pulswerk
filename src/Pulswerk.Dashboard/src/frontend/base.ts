@@ -1,8 +1,10 @@
-// @ts-nocheck
 /**
- * base.js — Shared utilities available on all pages.
+ * base.ts — Shared utilities available on all pages.
  * Loaded in _Layout.cshtml before modals.js and page-specific scripts.
  */
+
+import { getUserIdentity, syncWindowAuthGlobals } from './lib/auth';
+import { escapeHtml } from './lib/format';
 
 // ── Global key metadata cache ─────────────────────────────────────────────
 // Populated lazily on first use. Pages with their own allKeys (e.g. Dashboards)
@@ -54,28 +56,28 @@ async function ensureKeysMeta(keys?: string | string[]): Promise<void> {
         try {
             const r = await fetch(`/plswk/api/telemetries?keys=${encodeURIComponent(missingKeys.join(','))}`);
             if (r.ok) {
-                const data = await r.json();
+                const data = (await r.json()) as ITelemetryMeta[];
                 const merged = [...allKeys];
-                data.forEach((m: any) => {
+                data.forEach((m: ITelemetryMeta) => {
                     if (!merged.some(x => x.key === m.key)) merged.push(m);
                 });
                 allKeys = merged;
             }
-        } catch (e) { /* non-critical */ }
+        } catch { /* non-critical */ }
     } else {
         if ((window as any).allKeysLoaded) return;
         try {
             const r = await fetch('/plswk/api/telemetries');
             if (r.ok) {
-                const data = await r.json();
+                const data = (await r.json()) as ITelemetryMeta[];
                 const merged = [...allKeys];
-                data.forEach((m: any) => {
+                data.forEach((m: ITelemetryMeta) => {
                     if (!merged.some(x => x.key === m.key)) merged.push(m);
                 });
                 allKeys = merged;
                 (window as any).allKeysLoaded = true;
             }
-        } catch (e) { /* non-critical */ }
+        } catch { /* non-critical */ }
     }
 }
 
@@ -95,12 +97,14 @@ async function fetchLatestValues(keys: string | string[]): Promise<Record<string
             },
             body: JSON.stringify({ keys: keysArray })
         });
-        return r.ok ? await r.json() : {};
-    } catch (e) { return {}; }
+        return r.ok ? (await r.json() as Record<string, any>) : {};
+    } catch { return {}; }
 }
 
 // ── HTML helpers ──────────────────────────────────────────────────────────
-function esc(s: string | null | undefined): string { const d = document.createElement('div'); d.textContent = s ?? ''; return d.innerHTML; }
+function esc(s: string | null | undefined): string {
+    return escapeHtml(s);
+}
 
 function friendlyName(key: string): string {
     if (allKeys.length) {
@@ -169,11 +173,11 @@ async function pwConfirm(message: string, title: string = 'Confirm Action'): Pro
             }, 200);
         };
 
-        const cancelBtn = modal.querySelector('#pwConfirmCancelBtn') as HTMLButtonElement;
-        const okBtn = modal.querySelector('#pwConfirmOkBtn') as HTMLButtonElement;
+        const cancelBtn = modal.querySelector<HTMLButtonElement>('#pwConfirmCancelBtn');
+        const okBtn = modal.querySelector<HTMLButtonElement>('#pwConfirmOkBtn');
 
-        cancelBtn.onclick = () => close(false);
-        okBtn.onclick = () => close(true);
+        if (cancelBtn) cancelBtn.onclick = () => close(false);
+        if (okBtn) okBtn.onclick = () => close(true);
         
         const handleKeyDown = (e: KeyboardEvent) => {
             if (e.key === 'Escape') { e.preventDefault(); close(false); }
@@ -181,7 +185,7 @@ async function pwConfirm(message: string, title: string = 'Confirm Action'): Pro
         };
         document.addEventListener('keydown', handleKeyDown);
 
-        okBtn.focus();
+        okBtn?.focus();
     });
 }
 
@@ -234,7 +238,7 @@ function pwToast(message: string, type: 'success' | 'error' = 'success'): void {
         payload.page = location.pathname;
         try {
             navigator.sendBeacon('/plswk/api/client-error', JSON.stringify(payload));
-        } catch (_) {
+        } catch {
             // sendBeacon not available, try fetch fire-and-forget
             fetch('/plswk/api/client-error', {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -244,13 +248,13 @@ function pwToast(message: string, type: 'success' | 'error' = 'success'): void {
     }
 
     window.onerror = function(msg, source, line, col, error) {
-        reportError({ msg: String(msg), source: String(source), line: Number(line), col: Number(col), stack: error?.stack || '' });
+        reportError({ msg: String(msg), source: String(source ?? ''), line: Number(line ?? 0), col: Number(col ?? 0), stack: error?.stack || '' });
     };
 
-    window.onunhandledrejection = function(event) {
-        const reason = event.reason;
+    window.onunhandledrejection = function(event: PromiseRejectionEvent) {
+        const reason = event.reason as { message?: string; fileName?: string; lineNumber?: number; columnNumber?: number; stack?: string } | undefined;
         reportError({
-            msg: 'Unhandled Promise: ' + (reason?.message || String(reason)),
+            msg: 'Unhandled Promise: ' + (reason?.message || String(event.reason)),
             source: reason?.fileName || '',
             line: reason?.lineNumber || 0,
             col: reason?.columnNumber || 0,
@@ -317,27 +321,13 @@ window.pw_fav = {
 };
 
 async function loadUserIdentity(): Promise<void> {
-    try {
-        const r = await fetch('/plswk/api/user/identity');
-        if (!r.ok) return;
-        _currentUser = await r.json();
-    } catch (e) {
-        // Fail-closed: if the identity request fails we cannot determine the user's
-        // actual rights, so deny everything rather than accidentally grant access.
-        _currentUser = {
-            authenticated: false, user: 'Public', name: 'Public', email: '', groups: [],
-            permissions: { canWriteValue: false, canAckAlarm: false, canEditDashboard: false, canEditFavorites: false }
-        };
-    }
+    const identity = await getUserIdentity();
+    _currentUser = identity;
+    syncWindowAuthGlobals(identity);
+    (window as any).pwCanEditConfig = identity.permissions.canEditConfig;
 
-    // Set global permission flags
-    window.pwCanWriteValue = _currentUser!.permissions.canWriteValue;
-    window.pwCanAckAlarm = _currentUser!.permissions.canAckAlarm;
-    window.pwCanEditDashboard = _currentUser!.permissions.canEditDashboard;
-    window.pwCanEditFavorites = _currentUser!.permissions.canEditFavorites;
-
-    updateUserBadge(_currentUser!);
-    applyRightsToUI(_currentUser!);
+    updateUserBadge(identity);
+    applyRightsToUI(identity);
 
     if (typeof (window as any).loadFavorites === 'function') {
         (window as any).loadFavorites();
@@ -442,7 +432,8 @@ function toggleUserPopover(e?: Event): void {
 // Close popover when clicking outside
 document.addEventListener('click', function(e: Event) {
     const pop = document.getElementById('userPopover');
-    if (pop && pop.classList.contains('open') && !(e.target as HTMLElement).closest('#userPopover') && !(e.target as HTMLElement).closest('#userBadge')) {
+    const target = e.target as HTMLElement | null;
+    if (pop && pop.classList.contains('open') && target && !target.closest('#userPopover') && !target.closest('#userBadge')) {
         pop.classList.remove('open');
     }
 });
