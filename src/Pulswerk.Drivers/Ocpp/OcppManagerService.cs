@@ -852,7 +852,8 @@ namespace Pulswerk.Drivers.Ocpp
                     return false;
 
                 var bytes = Encoding.UTF8.GetBytes(message);
-                await socket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
+                using var sendCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                await socket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, sendCts.Token);
                 return true;
             }
             catch (Exception ex)

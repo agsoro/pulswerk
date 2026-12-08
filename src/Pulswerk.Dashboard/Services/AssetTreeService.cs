@@ -89,8 +89,10 @@ namespace Pulswerk.Dashboard
                     }
                 }
 
-                // Populate live values for all points in the tree
-                PopulateTree(deviceTree);
+                // Populate live values for all points in the tree (skip for metadata-only cache builds
+                // to avoid acquiring LatestValues while holding _cacheLock).
+                if (includeLiveValues)
+                    PopulateTree(deviceTree);
 
                 // Merge into the global hierarchy
                 if (device.Path != null && device.Path.Count > 0)
@@ -217,7 +219,7 @@ namespace Pulswerk.Dashboard
             }
 
             var resolved = new List<string>();
-            var keysList = allKeys ?? GetAvailableTelemetries();
+            var keysList = allKeys ?? GetCachedTelemetriesMetadata();
             foreach (var ak in keysList)
             {
                 if (IsMatch(pathPattern, ak.Path ?? ""))

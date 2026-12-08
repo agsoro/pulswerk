@@ -947,7 +947,11 @@ namespace Pulswerk.Drivers.Knx
                 {
                     KnxTcpSession? session;
                     lock (_socketLock) { session = _session; }
-                    session?.SendFrameAsync(dis).GetAwaiter().GetResult();
+                    if (session != null)
+                    {
+                        using var disCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                        session.SendFrameAsync(dis, disCts.Token).GetAwaiter().GetResult();
+                    }
                 }
                 catch { }
             }

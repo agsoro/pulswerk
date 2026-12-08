@@ -2426,31 +2426,47 @@ namespace Pulswerk.Drivers.BACnet
         /// </summary>
         public void DisposeCovClient(string deviceName)
         {
+            BacnetClient? covClient;
+            BacnetAddress? covAddress;
+            List<BacnetObjectInfo> objectsToCancel;
+            bool isSharedClient;
+
             lock (_stateLock)
             {
                 if (!_stateByDevice.TryGetValue(deviceName, out var s)) return;
                 if (s.CovClient is null) return;
-                try
+
+                covClient = s.CovClient;
+                covAddress = s.CovAddress;
+                objectsToCancel = s.CachedObjects
+                    .Where(o => !s.CovFallbackPoll.ContainsKey(o.ObjectId))
+                    .ToList();
+                isSharedClient = _clientsByConnection.Values.Contains(covClient);
+                s.CovClient = null;
+            }
+
+            // Perform network unsubscribe + socket disposal outside _stateLock so
+            // concurrent IsWritable/FindCachedObject/GetDiscoveredObjects calls never stall.
+            try
+            {
+                if (covAddress != null)
                 {
-                    // Cancel all active subscriptions before closing the socket
-                    foreach (var obj in s.CachedObjects
-                        .Where(o => !s.CovFallbackPoll.ContainsKey(o.ObjectId)))
+                    foreach (var obj in objectsToCancel)
                     {
                         try
                         {
-                            s.CovClient.SubscribeCOVRequest(
-                                s.CovAddress!, obj.ObjectId,
+                            covClient.SubscribeCOVRequest(
+                                covAddress, obj.ObjectId,
                                 1u, true, false, 0u, 0);
                         }
                         catch { /* best-effort */ }
                     }
                 }
-                finally
-                {
-                    if (!_clientsByConnection.Values.Contains(s.CovClient))
-                        s.CovClient.Dispose();
-                    s.CovClient = null;
-                }
+            }
+            finally
+            {
+                if (!isSharedClient)
+                    covClient.Dispose();
             }
         }
 

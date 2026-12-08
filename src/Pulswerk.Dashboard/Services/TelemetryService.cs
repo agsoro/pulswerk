@@ -27,6 +27,12 @@ namespace Pulswerk.Dashboard
             var changedValues = new Dictionary<string, string>();
             DateTime now = DateTime.UtcNow;
 
+            // Pre-resolve metadata keys outside lock (LatestValues) so virtual pathsum() formulas
+            // never acquire _cacheLock while LatestValues is held (prevents AB-BA deadlock).
+            List<AvailableTelemetryDto>? allKeysForPathSum = null;
+            if (_virtualTelemetries.Count > 0)
+                allKeysForPathSum = GetCachedTelemetriesMetadata();
+
             lock (LatestValues)
             {
                 foreach (var kvp in values)
@@ -59,7 +65,7 @@ namespace Pulswerk.Dashboard
                 {
                     try
                     {
-                        var valStr = GetLiveValueForFormula(vt.Formula, vt.Units, vt.Device);
+                        var valStr = GetLiveValueForFormula(vt.Formula, vt.Units, vt.Device, allKeysForPathSum);
                         LatestValues.TryGetValue(vt.Key, out var oldVal);
                         if (valStr != oldVal?.ToString())
                         {
@@ -124,12 +130,11 @@ namespace Pulswerk.Dashboard
         // ── Available telemetry list (cached) ─────────────────────────────────
 
         /// <summary>
-        /// Returns all available data point keys with metadata for the dashboard widget key picker.
-        /// Uses a 10-second in-memory cache to prevent O(N²) tree-building on every call.
+        /// Returns the cached read-only metadata list without cloning or acquiring <see cref="LatestValues"/>.
+        /// Safe to call from formula/pathsum resolvers without risk of lock-order inversion.
         /// </summary>
-        public List<AvailableTelemetryDto> GetAvailableTelemetries(bool includeLiveValues = false)
+        private List<AvailableTelemetryDto> GetCachedTelemetriesMetadata()
         {
-            List<AvailableTelemetryDto> baseList;
             lock (_cacheLock)
             {
                 if (_cachedTelemetries == null || (DateTime.UtcNow - _cacheTimestamp).TotalSeconds > 10)
@@ -137,8 +142,17 @@ namespace Pulswerk.Dashboard
                     _cachedTelemetries = BuildAvailableTelemetriesInternal(false);
                     _cacheTimestamp = DateTime.UtcNow;
                 }
-                baseList = _cachedTelemetries;
+                return _cachedTelemetries;
             }
+        }
+
+        /// <summary>
+        /// Returns all available data point keys with metadata for the dashboard widget key picker.
+        /// Uses a 10-second in-memory cache to prevent O(N²) tree-building on every call.
+        /// </summary>
+        public List<AvailableTelemetryDto> GetAvailableTelemetries(bool includeLiveValues = false)
+        {
+            var baseList = GetCachedTelemetriesMetadata();
 
             return baseList.Select(item =>
             {
@@ -233,7 +247,7 @@ namespace Pulswerk.Dashboard
                             Type = dp.Type,
                             Path = currentPath,
                             Value = dp.Value,
-                            LastUpdate = FormatLastUpdate(dp.Key),
+                            LastUpdate = includeLiveValues ? FormatLastUpdate(dp.Key) : "Never",
                             ParentId = dp.ParentId,
                             ParentPath = dp.ParentPath,
                             Device = dev?.Name ?? "System",
@@ -260,47 +274,75 @@ namespace Pulswerk.Dashboard
         public Dictionary<string, string> GetCurrentValues(List<string> keys)
         {
             var result = new Dictionary<string, string>();
+            List<string>? missingKeys = null;
+
             lock (LatestValues)
             {
-                List<AvailableTelemetryDto>? allKeys = null;
                 foreach (var key in keys)
                 {
                     if (LatestValues.TryGetValue(key, out var val))
                     {
                         result[key] = val?.ToString() ?? "---";
-                        continue;
                     }
-
-                    var device = IdentifyDeviceFromTelemetryKey(key);
-                    if (device?.DeviceType == "virtual" && device.Telemetries != null)
+                    else
                     {
-                        string pointKey = key.Substring(device.Id.Length + 1);
-                        var dp = device.Telemetries.FirstOrDefault(t => t.Id == pointKey);
-                        if (dp != null && !string.IsNullOrWhiteSpace(dp.Formula))
-                        {
-                            allKeys ??= GetAvailableTelemetries();
-                            var computed = GetLiveValueForFormula(dp.Formula, dp.Units, device, allKeys);
-                            LatestValues[key] = computed;
-                            LatestTimestamps[key] = DateTime.UtcNow;
-                            result[key] = computed;
-                            continue;
-                        }
+                        missingKeys ??= new List<string>();
+                        missingKeys.Add(key);
                     }
+                }
+            }
 
-                    if (key.Contains(":consumption:") ||
-                        !System.Text.RegularExpressions.Regex.IsMatch(key, @"^[a-zA-Z0-9_\-\.:]+$"))
+            if (missingKeys == null)
+                return result;
+
+            // Resolve formula/virtual/consumption keys OUTSIDE lock (LatestValues) so
+            // GetAvailableTelemetries() (_cacheLock) is never acquired while LatestValues is held.
+            List<AvailableTelemetryDto>? allKeys = null;
+            var computedUpdates = new Dictionary<string, string>();
+
+            foreach (var key in missingKeys)
+            {
+                var device = IdentifyDeviceFromTelemetryKey(key);
+                if (device?.DeviceType == "virtual" && device.Telemetries != null)
+                {
+                    string pointKey = key.Substring(device.Id.Length + 1);
+                    var dp = device.Telemetries.FirstOrDefault(t => t.Id == pointKey);
+                    if (dp != null && !string.IsNullOrWhiteSpace(dp.Formula))
                     {
                         allKeys ??= GetAvailableTelemetries();
-                        var computed = GetLiveValueForFormula(key, null, null, allKeys);
-                        LatestValues[key] = computed;
-                        LatestTimestamps[key] = DateTime.UtcNow;
+                        var computed = GetLiveValueForFormula(dp.Formula, dp.Units, device, allKeys);
+                        computedUpdates[key] = computed;
                         result[key] = computed;
                         continue;
                     }
+                }
 
-                    result[key] = "---";
+                if (key.Contains(":consumption:") ||
+                    !System.Text.RegularExpressions.Regex.IsMatch(key, @"^[a-zA-Z0-9_\-\.:]+$"))
+                {
+                    allKeys ??= GetAvailableTelemetries();
+                    var computed = GetLiveValueForFormula(key, null, null, allKeys);
+                    computedUpdates[key] = computed;
+                    result[key] = computed;
+                    continue;
+                }
+
+                result[key] = "---";
+            }
+
+            if (computedUpdates.Count > 0)
+            {
+                var now = DateTime.UtcNow;
+                lock (LatestValues)
+                {
+                    foreach (var kv in computedUpdates)
+                    {
+                        LatestValues[kv.Key] = kv.Value;
+                        LatestTimestamps[kv.Key] = now;
+                    }
                 }
             }
+
             return result;
         }
 
@@ -674,15 +716,20 @@ namespace Pulswerk.Dashboard
         {
             try
             {
+                formula = ExpandFormula(formula, device);
+
+                // Resolve pathsum() keys BEFORE acquiring LatestValues so we never acquire
+                // _cacheLock (inside GetAvailableTelemetries) while holding LatestValues.
+                List<string>? pathSumKeys = formula.StartsWith("pathsum(")
+                    ? ResolvePathSumKeys(formula, allKeys)
+                    : null;
+
                 lock (LatestValues)
                 {
-                    formula = ExpandFormula(formula, device);
-
-                    if (formula.StartsWith("pathsum("))
+                    if (pathSumKeys != null)
                     {
-                        var keys = ResolvePathSumKeys(formula, allKeys);
                         double sum = 0;
-                        foreach (var k in keys)
+                        foreach (var k in pathSumKeys)
                             if (LatestValues.TryGetValue(k, out var v) && TryToDouble(v, out double d))
                                 sum += d;
                         return Math.Round(sum, 2).ToString(CultureInfo.InvariantCulture);
