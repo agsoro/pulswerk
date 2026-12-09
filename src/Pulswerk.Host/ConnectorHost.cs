@@ -435,6 +435,9 @@ namespace Pulswerk.Host
                     async (key, value) => await dataService.WriteValueAsync(key, value)
                 );
 
+                // Automatically register all configured OCPP wallboxes as EMS consumers with defaults.
+                EmsService.Instance.SyncWallboxConsumers(dataService.Config.Devices);
+
                 EmsService.Instance.OnTelemetryUpdated += (telemetries) =>
                 {
                     var update = new Dictionary<string, object>();

@@ -612,6 +612,7 @@ namespace Pulswerk.Dashboard.Controllers
                     catch { /* fall back to merging onto current in-memory config */ }
                 }
                 _data.ApplyConfigOverride(newOverride, baseCfg);
+                EmsService.Instance.SyncWallboxConsumers(_data.Config.Devices);
 
                 return Ok();
             }

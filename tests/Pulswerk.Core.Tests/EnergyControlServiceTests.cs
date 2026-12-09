@@ -1409,5 +1409,68 @@ namespace Pulswerk.Core.Tests
             // After 60 s backoff -> allowed to retry.
             Assert.True(EmsService.ShouldWriteSetpoint(consumer, 8.11, t0.AddSeconds(120)));
         }
+
+        [Fact]
+        public void SyncWallboxConsumers_AddsMissingOcppDevicesWithDefaultProfileAndPreservesExisting()
+        {
+            var svc = EmsService.Instance;
+            var backup = new List<EnergyConsumer>(svc.Consumers);
+            try
+            {
+                svc.Consumers.Clear();
+                // Pre-existing customized consumer for LP1
+                svc.Consumers.Add(new EnergyConsumer
+                {
+                    Id = "custom-lp1",
+                    Name = "Custom LP1",
+                    Priority = 3,
+                    BasePowerKw = 2.0,
+                    HasOptionalTier = true,
+                    MaxOptionalKw = 9.0,
+                    ActualPowerKey = "LP1_power",
+                    ForcePowerKey = "LP1_force_power"
+                });
+
+                var devices = new List<Pulswerk.Core.DeviceConfig>
+                {
+                    new Pulswerk.Core.DeviceConfig("LP1", "Wallbox LP1", "ocpp"),
+                    new Pulswerk.Core.DeviceConfig("LP2", "Wallbox LP2", "ocpp"),
+                    new Pulswerk.Core.DeviceConfig("ocpp-master", "OCPP Master", "ocpp-master"),
+                    new Pulswerk.Core.DeviceConfig("grid", "Grid Meter", "modbus")
+                };
+
+                int added = svc.SyncWallboxConsumers(devices);
+                Assert.Equal(1, added);
+                Assert.Equal(2, svc.Consumers.Count);
+
+                // Existing LP1 was not duplicated or overwritten
+                var lp1 = Assert.Single(svc.Consumers, c => c.ForcePowerKey == "LP1_force_power");
+                Assert.Equal("Custom LP1", lp1.Name);
+                Assert.Equal(3, lp1.Priority);
+
+                // New LP2 received exact default profile (Base 4, Opt 7, Min 0, Standby 0, Priority 1, Auto)
+                var lp2 = Assert.Single(svc.Consumers, c => c.ForcePowerKey == "LP2_force_power");
+                Assert.Equal("wb-lp2", lp2.Id);
+                Assert.Equal("Wallbox LP2", lp2.Name);
+                Assert.Equal(1, lp2.Priority);
+                Assert.Equal(4.0, lp2.BasePowerKw);
+                Assert.True(lp2.HasOptionalTier);
+                Assert.Equal(7.0, lp2.MaxOptionalKw);
+                Assert.Equal(0.0, lp2.MinOptionalKw);
+                Assert.Equal(0.0, lp2.StandbyOptionalKw);
+                Assert.Equal(11.0, lp2.MaxPowerKw);
+                Assert.Equal("LP2_power", lp2.ActualPowerKey);
+                Assert.Equal("LP2_force_power", lp2.ForcePowerKey);
+                Assert.Equal(ConsumerControlMode.Auto, lp2.Mode);
+
+                // Re-running is idempotent
+                Assert.Equal(0, svc.SyncWallboxConsumers(devices));
+            }
+            finally
+            {
+                svc.Consumers.Clear();
+                svc.Consumers.AddRange(backup);
+            }
+        }
     }
 }

@@ -872,6 +872,68 @@ namespace Pulswerk.Ems
             PublishTelemetries();
         }
 
+        /// <summary>
+        /// Ensures every configured OCPP wallbox device has a corresponding EMS consumer
+        /// using the default wallbox profile (Priority 1, Base 4 kW, Optional 7 kW, Min 0 kW,
+        /// Standby 0 kW, Max 11 kW, Auto mode). Existing consumers matched by key prefix or ID
+        /// are left untouched so user customizations are preserved.
+        /// </summary>
+        public int SyncWallboxConsumers(IEnumerable<DeviceConfig>? devices)
+        {
+            if (devices == null) return 0;
+
+            int added = 0;
+            foreach (var dev in devices)
+            {
+                if (dev == null ||
+                    string.IsNullOrWhiteSpace(dev.Id) ||
+                    !string.Equals(dev.DeviceType, "ocpp", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string prefix = dev.Id + "_";
+                string defaultId = $"wb-{dev.Id.ToLowerInvariant()}";
+
+                bool exists = Consumers.Any(c =>
+                    (!string.IsNullOrWhiteSpace(c.ForcePowerKey) && c.ForcePowerKey.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrWhiteSpace(c.ActualPowerKey) && c.ActualPowerKey.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) ||
+                    string.Equals(c.Id, dev.Id, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(c.Id, defaultId, StringComparison.OrdinalIgnoreCase));
+
+                if (exists) continue;
+
+                Consumers.Add(new EnergyConsumer
+                {
+                    Id = defaultId,
+                    Name = string.IsNullOrWhiteSpace(dev.Name) ? $"Wallbox {dev.Id}" : dev.Name,
+                    Mode = ConsumerControlMode.Auto,
+                    Priority = 1,
+                    BasePowerKw = 4.0,
+                    HasOptionalTier = true,
+                    MaxOptionalKw = 7.0,
+                    MinOptionalKw = 0.0,
+                    StandbyOptionalKw = 0.0,
+                    MaxPowerKw = 11.0,
+                    ActualPowerKey = $"{dev.Id}_power",
+                    ForcePowerKey = $"{dev.Id}_force_power"
+                });
+                added++;
+            }
+
+            if (added > 0)
+            {
+                if (_billingStore != null)
+                {
+                    _billingStore.SetSetting("energy_consumers_config", JsonSerializer.Serialize(Consumers));
+                }
+                PublishTelemetries();
+                Log.Info($"[EnergyControl] Auto-added {added} OCPP wallbox consumer(s) to EMS.");
+            }
+
+            return added;
+        }
+
         public EnergySystemSnapshot GetSnapshot()
         {
             double totalControllable = Consumers.Where(c => c.HasOptionalTier && c.MaxOptionalKw > 0.0).Sum(c => c.ActualPowerKw);
