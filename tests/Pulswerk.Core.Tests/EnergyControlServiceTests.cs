@@ -105,11 +105,12 @@ namespace Pulswerk.Core.Tests
                 RampPercentPerCycle = 100.0
             };
 
-            // Only 2 kW of the battery's 5 kW discharge ceiling remains available.
+            // 1 kW is already drawn by the wallbox, and 2 kW of the battery's 5 kW discharge
+            // ceiling remains available -> total budget for the wallbox is 1 + 2 = 3 kW.
             EnergyDispatchEngine.Dispatch(sources, gridPowerKw: 0.0, pvPowerKw: 0.0, batteryPowerKw: 3.0, batterySocPct: 50.0, new[] { wallbox });
 
-            Assert.Equal(2.0, wallbox.AllocatedOptionalKw);
-            Assert.Equal(2.0, wallbox.AllocatedPowerKw);
+            Assert.Equal(3.0, wallbox.AllocatedOptionalKw);
+            Assert.Equal(3.0, wallbox.AllocatedPowerKw);
             Assert.Equal("Autarky (Source Limited)", wallbox.Status);
         }
 
@@ -161,7 +162,8 @@ namespace Pulswerk.Core.Tests
                 Priority = 2
             };
 
-            // Two kW remain after the battery's current 3 kW discharge; it must not be allocated twice.
+            // Both consumers already draw 1 kW each (2 kW total) and 2 kW of the 5 kW battery
+            // ceiling remains -> 4 kW total budget, awarded to priority 1 first.
             EnergyDispatchEngine.Dispatch(
                 sources,
                 gridPowerKw: 0.0,
@@ -170,7 +172,7 @@ namespace Pulswerk.Core.Tests
                 batterySocPct: 50.0,
                 new[] { lowPriority, highPriority });
 
-            Assert.Equal(2.0, highPriority.AllocatedOptionalKw);
+            Assert.Equal(4.0, highPriority.AllocatedOptionalKw);
             Assert.Equal(0.0, lowPriority.AllocatedOptionalKw);
         }
 
@@ -216,8 +218,8 @@ namespace Pulswerk.Core.Tests
 
             var consumers = new List<EnergyConsumer> { wallbox, heatPump, noMinimum };
 
-            // Grid imports 3 kW -> all controllable consumers drop to their guaranteed minimum.
-            EnergyDispatchEngine.Dispatch(sources, gridPowerKw: 3.0, pvPowerKw: 0.0, batteryPowerKw: 0.0, batterySocPct: 50.0, consumers);
+            // Grid imports 10 kW (exceeds all reducible optional load) -> all controllable consumers drop to their guaranteed minimum.
+            EnergyDispatchEngine.Dispatch(sources, gridPowerKw: 10.0, pvPowerKw: 0.0, batteryPowerKw: 0.0, batterySocPct: 50.0, consumers);
 
             // Wallbox: base 0 + guaranteed minimum 1.38 kW.
             Assert.Equal(1.38, wallbox.AllocatedOptionalKw);
@@ -314,14 +316,174 @@ namespace Pulswerk.Core.Tests
                 MaxPowerKw = 22.0
             };
 
-            // Phase 1: grid import -> curtailed.
-            EnergyDispatchEngine.Dispatch(sources, gridPowerKw: 3.0, pvPowerKw: 0.0, batteryPowerKw: 0.0, batterySocPct: 50.0, new[] { wallbox });
+            // Phase 1: grid import of 10 kW exceeds wallbox's 6.5 kW draw -> curtailed to 0.
+            EnergyDispatchEngine.Dispatch(sources, gridPowerKw: 10.0, pvPowerKw: 0.0, batteryPowerKw: 0.0, batterySocPct: 50.0, new[] { wallbox });
             Assert.Equal(0.0, wallbox.AllocatedOptionalKw);
 
             // Phase 2: import stops -> the running consumer starts at its first step.
             EnergyDispatchEngine.Dispatch(sources, gridPowerKw: 0.0, pvPowerKw: 10.0, batteryPowerKw: 0.0, batterySocPct: 50.0, new[] { wallbox });
             Assert.Equal(0.44, wallbox.AllocatedOptionalKw);
             Assert.Equal("Autarky (Unrestricted)", wallbox.Status);
+        }
+
+        [Fact]
+        public void Dispatch_FullPowerMode_ObeysGridMaxImportKw()
+        {
+            var sources = CreateDefaultSources(gridLimit: 11.0);
+            var wallbox = new EnergyConsumer
+            {
+                Id = "wb-full",
+                Name = "Wallbox LP1",
+                Mode = ConsumerControlMode.FullPower,
+                HasOptionalTier = true,
+                BasePowerKw = 0.0,
+                MaxOptionalKw = 8.0,
+                MaxPowerKw = 11.0,
+                ActualPowerKw = 10.0
+            };
+
+            // House draws 3 kW + wallbox draws 10 kW = 13 kW grid import (2 kW over GridMaxImportKw 11 kW).
+            // FullPower must throttle wallbox from 10 kW to 8 kW so grid import stays within 11 kW.
+            EnergyDispatchEngine.Dispatch(sources, gridPowerKw: 13.0, pvPowerKw: 0.0, batteryPowerKw: 0.0, batterySocPct: 10.0, new[] { wallbox });
+
+            Assert.Equal(8.0, wallbox.AllocatedOptionalKw);
+            Assert.Equal(8.0, wallbox.AllocatedPowerKw);
+            Assert.Equal("Full Power (Grid Limited)", wallbox.Status);
+        }
+
+        [Fact]
+        public void Dispatch_FullPowerMode_GrantsFullPowerWithinGridMaxImportKw()
+        {
+            var sources = CreateDefaultSources(gridLimit: 15.0);
+            var wallbox = new EnergyConsumer
+            {
+                Id = "wb-full-ok",
+                Name = "Wallbox LP1",
+                Mode = ConsumerControlMode.FullPower,
+                HasOptionalTier = true,
+                BasePowerKw = 0.0,
+                MaxOptionalKw = 8.0,
+                MaxPowerKw = 11.0,
+                ActualPowerKw = 6.0
+            };
+
+            // House draws 2 kW + wallbox draws 6 kW = 8 kW grid import (7 kW headroom below 15 kW limit).
+            // Total budget = 6 + 7 = 13 kW >= 11 kW -> wallbox gets its full 11 kW.
+            EnergyDispatchEngine.Dispatch(sources, gridPowerKw: 8.0, pvPowerKw: 0.0, batteryPowerKw: 0.0, batterySocPct: 10.0, new[] { wallbox });
+
+            Assert.Equal(11.0, wallbox.AllocatedOptionalKw);
+            Assert.Equal(11.0, wallbox.AllocatedPowerKw);
+            Assert.Equal("Full Power (Override)", wallbox.Status);
+        }
+
+        [Fact]
+        public void Dispatch_OffMode_PausesConsumerEvenWithSurplus()
+        {
+            var sources = CreateDefaultSources(8.0);
+            var wallbox = new EnergyConsumer
+            {
+                Id = "wb-off",
+                Name = "Wallbox LP2",
+                Mode = ConsumerControlMode.Off,
+                HasOptionalTier = true,
+                BasePowerKw = 0.0,
+                MaxOptionalKw = 11.0,
+                MinOptionalKw = 1.38,
+                MaxPowerKw = 11.0,
+                ActualPowerKw = 0.0
+            };
+
+            EnergyDispatchEngine.Dispatch(sources, gridPowerKw: -8.0, pvPowerKw: 10.0, batteryPowerKw: 0.0, batterySocPct: 90.0, new[] { wallbox });
+
+            Assert.Equal(0.0, wallbox.AllocatedOptionalKw);
+            Assert.Equal(0.0, wallbox.AllocatedPowerKw);
+            Assert.Equal("Off (Manual)", wallbox.Status);
+        }
+
+        [Fact]
+        public void Dispatch_ProportionalCurtailment_ShedsExcessInReversePriorityOrder()
+        {
+            var sources = CreateDefaultSources(8.0);
+            var p1 = new EnergyConsumer
+            {
+                Id = "wb-1",
+                Name = "Wallbox 1",
+                Priority = 1,
+                HasOptionalTier = true,
+                MaxOptionalKw = 11.0,
+                MinOptionalKw = 1.38,
+                MaxPowerKw = 11.0,
+                ActualPowerKw = 6.0,
+                AllocatedOptionalKw = 6.0
+            };
+            var p2 = new EnergyConsumer
+            {
+                Id = "wb-2",
+                Name = "Wallbox 2",
+                Priority = 2,
+                HasOptionalTier = true,
+                MaxOptionalKw = 11.0,
+                MinOptionalKw = 1.38,
+                MaxPowerKw = 11.0,
+                ActualPowerKw = 5.0,
+                AllocatedOptionalKw = 5.0
+            };
+
+            // Grid imports 2 kW -> only P2 should be reduced by 2 kW (5 -> 3 kW); P1 holds at 6 kW.
+            EnergyDispatchEngine.Dispatch(sources, gridPowerKw: 2.0, pvPowerKw: 9.0, batteryPowerKw: 0.0, batterySocPct: 50.0, new[] { p1, p2 });
+
+            Assert.Equal(3.0, p2.AllocatedOptionalKw);
+            Assert.Equal("Grid Import Curtailment", p2.Status);
+            Assert.Equal(6.0, p1.AllocatedOptionalKw);
+            Assert.Equal("Autarky (Holding)", p1.Status);
+        }
+
+        [Fact]
+        public void Dispatch_BatteryHeadroom_DoesNotStarveRunningConsumer()
+        {
+            var sources = CreateDefaultSources(8.0);
+            sources.BatteryMaxDischargeKw = 5.0;
+            var wallbox = new EnergyConsumer
+            {
+                Id = "wb-batt",
+                Name = "Wallbox",
+                HasOptionalTier = true,
+                MaxOptionalKw = 11.0,
+                MaxPowerKw = 11.0,
+                ActualPowerKw = 3.0,
+                AllocatedOptionalKw = 3.0,
+                RampPercentPerCycle = 100.0
+            };
+
+            // House draws 1 kW + wallbox draws 3 kW = 4 kW battery discharge (1 kW headroom left).
+            // Wallbox must be allowed up to 4 kW (not slashed to 1 kW).
+            EnergyDispatchEngine.Dispatch(sources, gridPowerKw: 0.0, pvPowerKw: 0.0, batteryPowerKw: 4.0, batterySocPct: 80.0, new[] { wallbox });
+
+            Assert.Equal(4.0, wallbox.AllocatedOptionalKw);
+            Assert.Equal(4.0, wallbox.AllocatedPowerKw);
+        }
+
+        [Fact]
+        public void Dispatch_IdleConsumerWithZeroMinOptional_GetsStartupAllocationWhenSurplusExists()
+        {
+            var sources = CreateDefaultSources(8.0);
+            sources.HasBattery = false;
+            var wallbox = new EnergyConsumer
+            {
+                Id = "wb-idle",
+                Name = "Wallbox",
+                HasOptionalTier = true,
+                MaxOptionalKw = 11.0,
+                MinOptionalKw = 0.0,
+                MaxPowerKw = 11.0,
+                ActualPowerKw = 0.0
+            };
+
+            // 4 kW grid export -> idle wallbox must receive 1.38 kW startup readiness so an EV can begin charging.
+            EnergyDispatchEngine.Dispatch(sources, gridPowerKw: -4.0, pvPowerKw: 5.0, batteryPowerKw: 0.0, batterySocPct: 0.0, new[] { wallbox });
+
+            Assert.Equal(1.38, wallbox.AllocatedOptionalKw);
+            Assert.Equal(1.38, wallbox.AllocatedPowerKw);
         }
 
         [Fact]

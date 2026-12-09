@@ -19,10 +19,10 @@ namespace Pulswerk.Drivers.Ocpp
         public static OcppManagerService Instance => _instance.Value;
 
         // Tracks active WebSocket connections by ChargePointId
-        private readonly ConcurrentDictionary<string, WebSocket> _activeSockets = new();
+        private readonly ConcurrentDictionary<string, WebSocket> _activeSockets = new(StringComparer.OrdinalIgnoreCase);
 
         // Tracks in-memory live telemetry values by ChargePointId
-        private readonly ConcurrentDictionary<string, Dictionary<string, object>> _liveTelemetry = new();
+        private readonly ConcurrentDictionary<string, Dictionary<string, object>> _liveTelemetry = new(StringComparer.OrdinalIgnoreCase);
 
         // Tracks active transaction IDs to details (ChargePointId, ConnectorId, IdTag, StartMeterValue)
         private readonly ConcurrentDictionary<int, ActiveTransactionInfo> _activeTransactions = new();
@@ -45,6 +45,7 @@ namespace Pulswerk.Drivers.Ocpp
         private readonly ConcurrentDictionary<string, int> _connectionGenerations = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, int> _configuredGenerations = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, SemaphoreSlim> _configLocks = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, SemaphoreSlim> _chargingProfileLocks = new(StringComparer.OrdinalIgnoreCase);
 
         private Timer? _watchdogTimer;
 
@@ -106,17 +107,54 @@ namespace Pulswerk.Drivers.Ocpp
         {
             Log.Info($"[OCPP] Charger '{chargePointId}' connecting...");
             
-            // Disconnect old socket if exists
-            if (_activeSockets.TryRemove(chargePointId, out var oldSocket))
+            // Atomically register the new socket before closing any previous one.
+            // Awaiting oldSocket.CloseAsync before registering would leave a gap where a
+            // third connection could register and then be overwritten/removed by this one.
+            WebSocket? oldSocket = null;
+            while (true)
             {
-                Log.Info($"[OCPP] Charger '{chargePointId}' replacing existing active WebSocket connection.");
-                try { await oldSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Replaced", CancellationToken.None); } catch { }
-                // The replaced socket is no longer referenced anywhere — dispose it instead of
-                // leaving it for the finalizer (it holds an unmanaged socket handle + buffers).
-                try { oldSocket.Dispose(); } catch { }
+                if (_activeSockets.TryGetValue(chargePointId, out var existing))
+                {
+                    if (_activeSockets.TryUpdate(chargePointId, socket, existing))
+                    {
+                        oldSocket = existing;
+                        break;
+                    }
+                }
+                else if (_activeSockets.TryAdd(chargePointId, socket))
+                {
+                    oldSocket = null;
+                    break;
+                }
             }
 
-            _activeSockets[chargePointId] = socket;
+            if (oldSocket != null && !ReferenceEquals(oldSocket, socket))
+            {
+                Log.Info($"[OCPP] Charger '{chargePointId}' replacing existing active WebSocket connection.");
+                var replacedSocket = oldSocket;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        using var closeCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                        if (replacedSocket.State == WebSocketState.Open || replacedSocket.State == WebSocketState.CloseReceived)
+                        {
+                            await replacedSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Replaced", closeCts.Token);
+                        }
+                    }
+                    catch
+                    {
+                        try { replacedSocket.Abort(); } catch { }
+                    }
+                    finally
+                    {
+                        // The replaced socket is no longer referenced anywhere — dispose it instead of
+                        // leaving it for the finalizer (it holds an unmanaged socket handle + buffers).
+                        try { replacedSocket.Dispose(); } catch { }
+                    }
+                });
+            }
+
             int generation = _connectionGenerations.AddOrUpdate(chargePointId, 1, (_, previous) => previous + 1);
             
             // Set initial telemetry as connected
@@ -172,15 +210,12 @@ namespace Pulswerk.Drivers.Ocpp
             }
             finally
             {
-                // A charger that reconnects within the same second (common after an aborted
-                // TCP connection) already registered its new socket. Only clean up when this
-                // handler still owns the active socket, otherwise the new connection would be
-                // torn down by the previous one's cleanup.
-                bool stillOwner = _activeSockets.TryGetValue(chargePointId, out var currentSocket) &&
-                                  ReferenceEquals(currentSocket, socket);
+                // Atomically remove only if this handler still owns the active socket.
+                // A separate check + TryRemove(key) would race with a reconnecting charger
+                // and could remove the newer connection's socket, leaving it orphaned.
+                bool stillOwner = _activeSockets.TryRemove(new KeyValuePair<string, WebSocket>(chargePointId, socket));
                 if (stillOwner)
                 {
-                    _activeSockets.TryRemove(chargePointId, out _);
                     UpdateTelemetryValue(chargePointId, "status", "Offline");
 
                     // Purge any transactions still open for this charge point. A charger that
@@ -198,6 +233,7 @@ namespace Pulswerk.Drivers.Ocpp
                     _callChains.TryRemove(chargePointId, out _);
                     _configuredGenerations.TryRemove(chargePointId, out _);
                     _configLocks.TryRemove(chargePointId, out _);
+                    _chargingProfileLocks.TryRemove(chargePointId, out _);
 
                     PublishServerTelemetry();
 
@@ -572,10 +608,17 @@ namespace Pulswerk.Drivers.Ocpp
                     }
                 }
 
+                // OCPP 1.6 transaction IDs are positive integers. Chargers often send
+                // transactionId=0 on connector-level MeterValues (e.g. in response to
+                // TriggerMessage) and must never overwrite or trigger recovery for an active session.
                 if (meterTransactionId is int recoveredTransactionId &&
+                    recoveredTransactionId > 0 &&
                     (!_chargePointTransactionIds.TryGetValue(chargePointId, out var knownTransactionId) ||
                      knownTransactionId != recoveredTransactionId))
                 {
+                    if (knownTransactionId > 0)
+                        _activeTransactions.TryRemove(knownTransactionId, out _);
+
                     _activeTransactions.TryAdd(recoveredTransactionId, new ActiveTransactionInfo(
                         chargePointId, meterConnectorId, "Recovered", 0.0, DateTime.UtcNow));
                     _chargePointTransactionIds[chargePointId] = recoveredTransactionId;
@@ -586,9 +629,7 @@ namespace Pulswerk.Drivers.Ocpp
                     if (telemetry.TryGetValue("force_power", out var forcePowerObj) &&
                         forcePowerObj is double forcePowerKw && forcePowerKw >= 0.0)
                     {
-                        int preferredPhases = telemetry.TryGetValue("charging_phases", out var phaseObj) &&
-                            phaseObj is double phaseValue ? (int)phaseValue : MaxPhases;
-                        var (amps, phases) = ResolveForcePower(forcePowerKw, preferredPhases);
+                        var (amps, phases) = ResolveForcePower(forcePowerKw);
                         await SetChargingLimitAsync(
                             chargePointId, meterConnectorId, amps, phases, forcePowerKw);
                     }
@@ -948,96 +989,106 @@ namespace Pulswerk.Drivers.Ocpp
             int? numPhases = null,
             double? explicitForcePowerKw = null)
         {
-            if (numPhases.HasValue)
+            var profileLock = _chargingProfileLocks.GetOrAdd(chargePointId, _ => new SemaphoreSlim(1, 1));
+            await profileLock.WaitAsync();
+            try
             {
-                UpdateTelemetryValue(chargePointId, "charging_phases", (double)numPhases.Value);
-            }
-            else
-            {
-                var dict = GetTelemetry(chargePointId);
-                if (dict.TryGetValue("charging_phases", out var phVal) && phVal is double ph)
+                if (numPhases.HasValue)
                 {
-                    numPhases = (int)ph;
+                    UpdateTelemetryValue(chargePointId, "charging_phases", (double)numPhases.Value);
                 }
-            }
-
-            int phases = maxCurrentAmps <= 0.0 ? 1 : (numPhases ?? MaxPhases);
-            double forcePowerKw = explicitForcePowerKw ?? (maxCurrentAmps <= 0.0
-                ? 0.0
-                : Math.Round(maxCurrentAmps * 230.0 * phases / 1000.0, 2));
-
-            Log.Info($"[OCPP] [{chargePointId}] Setting charge limit to {maxCurrentAmps}A ({forcePowerKw:F1} kW), Phases: {phases}");
-
-            UpdateTelemetryValue(chargePointId, "charging_phases", (double)phases);
-            UpdateTelemetryValue(chargePointId, "force_power", forcePowerKw);
-            UpdateTelemetryValue(chargePointId, TelemetryKeys.ForcePowerKw, forcePowerKw);
-
-            if (maxCurrentAmps < DefaultMaxCurrentAmps)
-            {
-                // Drop a lingering TxProfile (stackLevel 10) from a previous transaction so the
-                // new, lower limit is not overridden by a stale profile.
-                await ClearChargingProfileAsync(chargePointId, 0, "TxProfile", 10);
-            }
-
-            int? activeTxId = null;
-            if (_chargePointTransactionIds.TryGetValue(chargePointId, out var mappedTransactionId))
-            {
-                activeTxId = mappedTransactionId;
-                if (connectorId == 0 && _chargePointConnectorIds.TryGetValue(chargePointId, out var mappedConnectorId))
+                else
                 {
-                    connectorId = mappedConnectorId;
+                    var dict = GetTelemetry(chargePointId);
+                    if (dict.TryGetValue("charging_phases", out var phVal) && phVal is double ph)
+                    {
+                        numPhases = (int)ph;
+                    }
                 }
-            }
 
-            // If unrestricted (16A), remove every profile this service owns.
-            if (maxCurrentAmps >= DefaultMaxCurrentAmps)
-            {
-                await ClearChargingProfileAsync(chargePointId, 0, "ChargePointMaxProfile", 1);
-                await ClearChargingProfileAsync(chargePointId, 0, "TxDefaultProfile", 1);
-                await ClearChargingProfileAsync(chargePointId, 0, "TxProfile", 10);
-            }
+                int phases = maxCurrentAmps <= 0.0 ? 1 : (numPhases ?? MaxPhases);
+                double forcePowerKw = explicitForcePowerKw ?? (maxCurrentAmps <= 0.0
+                    ? 0.0
+                    : Math.Round(maxCurrentAmps * 230.0 * phases / 1000.0, 2));
 
-            int targetConnector = connectorId > 0 ? connectorId : 1;
+                Log.Info($"[OCPP] [{chargePointId}] Setting charge limit to {maxCurrentAmps}A ({forcePowerKw:F1} kW), Phases: {phases}");
 
-            // 1. Send ChargePointMaxProfile on connectorId: 0 (takes effect immediately across the hardware)
-            bool okMax = await SendChargingProfileMessageAsync(
-                chargePointId,
-                connectorId: 0,
-                profileId: 1,
-                stackLevel: 1,
-                purpose: "ChargePointMaxProfile",
-                kind: "Absolute",
-                limitAmps: maxCurrentAmps,
-                phases: phases);
+                UpdateTelemetryValue(chargePointId, "charging_phases", (double)phases);
+                UpdateTelemetryValue(chargePointId, "force_power", forcePowerKw);
+                UpdateTelemetryValue(chargePointId, TelemetryKeys.ForcePowerKw, forcePowerKw);
 
-            // 2. Send TxDefaultProfile on connectorId (serves as default for upcoming transactions)
-            bool okDefault = await SendChargingProfileMessageAsync(
-                chargePointId,
-                connectorId: targetConnector,
-                profileId: 2,
-                stackLevel: 1,
-                purpose: "TxDefaultProfile",
-                kind: "Absolute",
-                limitAmps: maxCurrentAmps,
-                phases: phases);
+                if (maxCurrentAmps < DefaultMaxCurrentAmps)
+                {
+                    // Drop a lingering TxProfile (stackLevel 10) from a previous transaction so the
+                    // new, lower limit is not overridden by a stale profile.
+                    await ClearChargingProfileAsync(chargePointId, 0, "TxProfile", 10);
+                }
 
-            // 3. If a transaction is actively ongoing, send TxProfile (required by OCPP 1.6 for live sessions)
-            bool okTx = true;
-            if (activeTxId.HasValue)
-            {
-                okTx = await SendChargingProfileMessageAsync(
+                int? activeTxId = null;
+                if (_chargePointTransactionIds.TryGetValue(chargePointId, out var mappedTransactionId) &&
+                    mappedTransactionId > 0)
+                {
+                    activeTxId = mappedTransactionId;
+                    if (connectorId == 0 && _chargePointConnectorIds.TryGetValue(chargePointId, out var mappedConnectorId))
+                    {
+                        connectorId = mappedConnectorId;
+                    }
+                }
+
+                // If unrestricted (16A), remove every profile this service owns.
+                if (maxCurrentAmps >= DefaultMaxCurrentAmps)
+                {
+                    await ClearChargingProfileAsync(chargePointId, 0, "ChargePointMaxProfile", 1);
+                    await ClearChargingProfileAsync(chargePointId, 0, "TxDefaultProfile", 1);
+                    await ClearChargingProfileAsync(chargePointId, 0, "TxProfile", 10);
+                }
+
+                int targetConnector = connectorId > 0 ? connectorId : 1;
+
+                // 1. Send ChargePointMaxProfile on connectorId: 0 (takes effect immediately across the hardware)
+                bool okMax = await SendChargingProfileMessageAsync(
+                    chargePointId,
+                    connectorId: 0,
+                    profileId: 1,
+                    stackLevel: 1,
+                    purpose: "ChargePointMaxProfile",
+                    kind: "Absolute",
+                    limitAmps: maxCurrentAmps,
+                    phases: phases);
+
+                // 2. Send TxDefaultProfile on connectorId (serves as default for upcoming transactions)
+                bool okDefault = await SendChargingProfileMessageAsync(
                     chargePointId,
                     connectorId: targetConnector,
-                    profileId: 3,
-                    stackLevel: 10,
-                    purpose: "TxProfile",
-                    kind: "Relative",
+                    profileId: 2,
+                    stackLevel: 1,
+                    purpose: "TxDefaultProfile",
+                    kind: "Absolute",
                     limitAmps: maxCurrentAmps,
-                    phases: phases,
-                    transactionId: activeTxId.Value);
-            }
+                    phases: phases);
 
-            return okMax && okDefault && okTx;
+                // 3. If a transaction is actively ongoing, send TxProfile (required by OCPP 1.6 for live sessions)
+                bool okTx = true;
+                if (activeTxId.HasValue)
+                {
+                    okTx = await SendChargingProfileMessageAsync(
+                        chargePointId,
+                        connectorId: targetConnector,
+                        profileId: 3,
+                        stackLevel: 10,
+                        purpose: "TxProfile",
+                        kind: "Relative",
+                        limitAmps: maxCurrentAmps,
+                        phases: phases,
+                        transactionId: activeTxId.Value);
+                }
+
+                return okMax && okDefault && okTx;
+            }
+            finally
+            {
+                profileLock.Release();
+            }
         }
 
         /// <summary>

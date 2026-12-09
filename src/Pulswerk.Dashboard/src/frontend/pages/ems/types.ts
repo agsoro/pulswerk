@@ -1,6 +1,9 @@
+export type ConsumerControlMode = 'Auto' | 'FullPower' | 'Off';
+
 export interface EnergyConsumer {
     id: string;
     name: string;
+    mode?: ConsumerControlMode;
     basePowerKw: number;
     hasOptionalTier: boolean;
     maxOptionalKw: number;

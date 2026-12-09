@@ -9,7 +9,7 @@ import { EnergySourcesSection } from './EnergySourcesSection';
 import { ConsumersSection } from './ConsumersSection';
 import { DecisionLogTable } from './DecisionLogTable';
 import { ConsumerModal, SystemConfigModal } from './EmsModals';
-import type { EmsConfigFormState, EnergyConsumer, EnergySystemSnapshot } from './types';
+import type { ConsumerControlMode, EmsConfigFormState, EnergyConsumer, EnergySystemSnapshot } from './types';
 
 const DEFAULT_CONFIG: EmsConfigFormState = {
     gridMaxKw: 8.0,
@@ -41,6 +41,7 @@ export function EmsPage() {
     const [showConsumerModal, setShowConsumerModal] = useState(false);
     const [editingConsumer, setEditingConsumer] = useState<Partial<EnergyConsumer> | null>(null);
     const [savingConsumer, setSavingConsumer] = useState(false);
+    const [updatingModeId, setUpdatingModeId] = useState<string | null>(null);
 
     const handleOpenSystemConfig = () => {
         const s = snapshot?.sources;
@@ -160,6 +161,21 @@ export function EmsPage() {
         }
     };
 
+    const handleChangeConsumerMode = async (id: string, mode: ConsumerControlMode) => {
+        setUpdatingModeId(id);
+        try {
+            await apiPost(`/plswk/api/ems/consumers/${encodeURIComponent(id)}/mode`, { mode });
+            await refresh();
+            notify.success(t('ems_mode_updated'));
+        } catch (err) {
+            console.error('Failed to update consumer mode:', err);
+            const msg = err instanceof Error ? err.message : String(err);
+            notify.error(`Failed to update mode: ${msg}`);
+        } finally {
+            setUpdatingModeId(null);
+        }
+    };
+
     const handleSaveConsumer = async (e: Event) => {
         e.preventDefault();
         if (!editingConsumer) return;
@@ -202,6 +218,8 @@ export function EmsPage() {
                     onAddConsumer={handleOpenAddConsumer}
                     onEditConsumer={handleOpenEditConsumer}
                     onDeleteConsumer={(id, name) => void handleDeleteConsumer(id, name)}
+                    onChangeMode={(id, mode) => void handleChangeConsumerMode(id, mode)}
+                    updatingModeId={updatingModeId}
                 />
             </div>
 

@@ -1756,6 +1756,7 @@ namespace Pulswerk.Dashboard.Controllers
                 consumers = snapshot.Consumers.Select(c => new {
                     id = c.Id,
                     name = c.Name,
+                    mode = c.Mode.ToString(),
                     basePowerKw = c.BasePowerKw,
                     hasOptionalTier = c.HasOptionalTier,
                     maxOptionalKw = c.MaxOptionalKw,
@@ -1858,11 +1859,52 @@ namespace Pulswerk.Dashboard.Controllers
             var svc = EmsService.Instance;
             var list = svc.Consumers.Where(c => !string.IsNullOrWhiteSpace(c.Id) && !string.IsNullOrWhiteSpace(c.Name)).ToList();
             int idx = list.FindIndex(c => c.Id.Equals(consumer.Id, StringComparison.OrdinalIgnoreCase));
-            if (idx >= 0) list[idx] = consumer;
-            else list.Add(consumer);
+            if (idx >= 0)
+            {
+                var prev = list[idx];
+                consumer.ActualPowerKw = prev.ActualPowerKw;
+                consumer.AllocatedOptionalKw = prev.AllocatedOptionalKw;
+                consumer.AllocatedPowerKw = prev.AllocatedPowerKw;
+                consumer.IsActivelyDemanding = prev.IsActivelyDemanding;
+                consumer.Status = prev.Status;
+                consumer.LastWrittenSetpointKw = prev.Mode == consumer.Mode ? prev.LastWrittenSetpointKw : -1.0;
+                consumer.LastWrittenUtc = prev.Mode == consumer.Mode ? prev.LastWrittenUtc : DateTime.MinValue;
+                list[idx] = consumer;
+            }
+            else
+            {
+                list.Add(consumer);
+            }
 
             svc.SaveConfiguration(svc.Enabled, svc.SourcesConfig, list);
             return Ok(new { success = true, consumer });
+        }
+
+        public class ConsumerModeDto
+        {
+            public string Mode { get; set; } = "Auto";
+        }
+
+        [HttpPost("ems/consumers/{id}/mode")]
+        public async Task<IActionResult> SetConsumerMode(string id, [FromBody] ConsumerModeDto req)
+        {
+            var serverCfg = _data.Config.Server;
+            if (!DashboardAuth.CanEditConfig(HttpContext, serverCfg)) return StatusCode(403);
+
+            if (req == null || !Enum.TryParse<ConsumerControlMode>(req.Mode, ignoreCase: true, out var mode))
+                return BadRequest("Invalid mode. Expected 'Auto', 'FullPower', or 'Off'.");
+
+            var updated = await EmsService.Instance.SetConsumerModeAsync(id, mode);
+            if (updated == null) return NotFound($"Consumer '{id}' not found.");
+
+            return Ok(new
+            {
+                success = true,
+                id = updated.Id,
+                mode = updated.Mode.ToString(),
+                allocatedPowerKw = updated.AllocatedPowerKw,
+                status = updated.Status
+            });
         }
 
         /// <summary>

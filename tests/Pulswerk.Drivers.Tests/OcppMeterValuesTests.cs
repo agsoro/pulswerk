@@ -323,5 +323,84 @@ namespace Pulswerk.Drivers.Tests
             Assert.Equal(0.0, Convert.ToDouble(telemetry["power"]));
             Assert.Equal(0.0, Convert.ToDouble(telemetry["current"]));
         }
+
+        [Fact]
+        public void ProcessMeterValues_WithZeroTransactionId_DoesNotOverwriteActiveTransaction()
+        {
+            _service.RegisterTransactionForTest(1006, new ActiveTransactionInfo(CpId, 1, "RFID-1", 1000));
+            _service.SetLiveTelemetryForTest(CpId, "force_power", 11.0);
+            _service.SetLiveTelemetryForTest(CpId, "charging_phases", 3.0);
+
+            // Triggered connector-level MeterValues often report transactionId = 0
+            string json = """
+            {
+                "connectorId": 1,
+                "transactionId": 0,
+                "meterValue": [
+                    {
+                        "sampledValue": [
+                            { "value": "3600", "measurand": "Power.Active.Import", "unit": "W" }
+                        ]
+                    }
+                ]
+            }
+            """;
+
+            using var doc = JsonDocument.Parse(json);
+            _service.ProcessMeterValues(CpId, doc.RootElement);
+
+            // Transaction 0 must NOT be added to active transactions or overwrite 1006
+            var serverTelem = _service.GetServerTelemetry();
+            Assert.Equal(1, Convert.ToInt32(serverTelem[Pulswerk.Core.TelemetryKeys.ActiveSessions]));
+
+            // Subsequent MeterValues with 1006 must not inflate active sessions either
+            string nextJson = """
+            {
+                "connectorId": 1,
+                "transactionId": 1006,
+                "meterValue": [
+                    {
+                        "sampledValue": [
+                            { "value": "3680", "measurand": "Power.Active.Import", "unit": "W" }
+                        ]
+                    }
+                ]
+            }
+            """;
+            using var nextDoc = JsonDocument.Parse(nextJson);
+            _service.ProcessMeterValues(CpId, nextDoc.RootElement);
+
+            serverTelem = _service.GetServerTelemetry();
+            Assert.Equal(1, Convert.ToInt32(serverTelem[Pulswerk.Core.TelemetryKeys.ActiveSessions]));
+        }
+
+        [Fact]
+        public void ProcessMeterValues_RecoveredTransaction_ResolvesForcePowerWithoutMeasuredPhaseFeedback()
+        {
+            // Simulate a 1-phase vehicle having updated charging_phases to 1 while force_power is 11 kW
+            _service.SetLiveTelemetryForTest(CpId, "force_power", 11.0);
+            _service.SetLiveTelemetryForTest(CpId, "charging_phases", 1.0);
+
+            string json = """
+            {
+                "connectorId": 1,
+                "transactionId": 1006,
+                "meterValue": [
+                    {
+                        "sampledValue": [
+                            { "value": "3680", "measurand": "Power.Active.Import", "unit": "W" }
+                        ]
+                    }
+                ]
+            }
+            """;
+
+            using var doc = JsonDocument.Parse(json);
+            _service.ProcessMeterValues(CpId, doc.RootElement);
+
+            var telemetry = _service.GetTelemetry(CpId);
+            Assert.Equal(11.0, Convert.ToDouble(telemetry["force_power"]));
+            Assert.Equal(3.0, Convert.ToDouble(telemetry["charging_phases"]));
+        }
     }
 }

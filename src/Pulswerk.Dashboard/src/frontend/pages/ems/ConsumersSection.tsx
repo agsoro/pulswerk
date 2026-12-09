@@ -1,13 +1,15 @@
 import { t } from '../../i18n';
 import { RollingEnergyLine } from './RollingEnergyLine';
 import { formatKwh, getConsumerIconConfig, openTelemetryDetails } from './types';
-import type { EnergyConsumer, EnergySystemSnapshot } from './types';
+import type { ConsumerControlMode, EnergyConsumer, EnergySystemSnapshot } from './types';
 
 export interface ConsumersSectionProps {
     snapshot: EnergySystemSnapshot | null;
     onAddConsumer: () => void;
     onEditConsumer: (consumer: EnergyConsumer) => void;
     onDeleteConsumer: (id: string, name: string) => void;
+    onChangeMode: (id: string, mode: ConsumerControlMode) => void;
+    updatingModeId?: string | null;
 }
 
 export function ConsumersSection({
@@ -15,6 +17,8 @@ export function ConsumersSection({
     onAddConsumer,
     onEditConsumer,
     onDeleteConsumer,
+    onChangeMode,
+    updatingModeId,
 }: ConsumersSectionProps) {
     const controllableConsumers = snapshot?.consumers?.filter(c => c.hasOptionalTier) ?? [];
     const uncontrollableConsumers = snapshot?.consumers?.filter(c => !c.hasOptionalTier) ?? [];
@@ -40,11 +44,15 @@ export function ConsumersSection({
 
             {/* Controllable Consumers List */}
             {controllableConsumers.map((consumer) => {
+                const mode: ConsumerControlMode = consumer.mode ?? 'Auto';
+                const isFullPower = mode === 'FullPower';
+                const isOff = mode === 'Off';
                 const optQuota = consumer.maxOptionalKw ?? 8.0;
-                const isBoosted = consumer.allocatedPowerKw > (consumer.basePowerKw ?? 0) + optQuota + 0.1;
-                const isIdle = !consumer.isActivelyDemanding;
+                const isBoosted = isFullPower || consumer.allocatedPowerKw > (consumer.basePowerKw ?? 0) + optQuota + 0.1;
+                const isIdle = !isFullPower && !isOff && !consumer.isActivelyDemanding;
                 const hasUnused = (consumer.unusedPowerKw ?? 0) > 0.1;
                 const iconCfg = getConsumerIconConfig(consumer.name, consumer.id);
+                const modeBusy = updatingModeId === consumer.id;
 
                 const cleanId = (consumer.id || '').toLowerCase().replace(/-/g, '_');
                 const actualKey = consumer.actualPowerKey || (cleanId ? `ems_${cleanId}_actual_power` : '');
@@ -126,6 +134,35 @@ export function ConsumersSection({
                                     <i class="fas fa-trash"></i>
                                 </button>
                             </div>
+                        </div>
+
+                        {/* Quick Mode Switch: Auto / Full Power / Off */}
+                        <div class="flex items-center gap-1.5 mb-3 bg-slate-950/60 border border-slate-800/80 rounded-xl p-1">
+                            {(
+                                [
+                                    { key: 'Auto' as const, label: t('ems_mode_auto'), icon: 'fa-sun', active: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' },
+                                    { key: 'FullPower' as const, label: t('ems_mode_full'), icon: 'fa-bolt', active: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40' },
+                                    { key: 'Off' as const, label: t('ems_mode_off'), icon: 'fa-power-off', active: 'bg-rose-500/20 text-rose-300 border-rose-500/40' },
+                                ]
+                            ).map(opt => {
+                                const selected = mode === opt.key;
+                                return (
+                                    <button
+                                        key={opt.key}
+                                        type="button"
+                                        disabled={modeBusy || selected}
+                                        onClick={() => onChangeMode(consumer.id, opt.key)}
+                                        class={`flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[0.7rem] font-bold border transition-all ${
+                                            selected
+                                                ? opt.active
+                                                : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/70'
+                                        } disabled:cursor-default`}
+                                    >
+                                        <i class={`fas ${opt.icon} text-[0.65rem]`}></i>
+                                        <span>{opt.label}</span>
+                                    </button>
+                                );
+                            })}
                         </div>
 
                         <div class="grid grid-cols-2 gap-4 mt-2">

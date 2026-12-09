@@ -140,10 +140,26 @@ namespace Pulswerk.Ems
         public double BatteryFullSocPct { get; set; } = 98.0;
     }
 
+    [JsonConverter(typeof(JsonStringEnumConverter))]
+    public enum ConsumerControlMode
+    {
+        Auto = 0,
+        FullPower = 1,
+        Off = 2
+    }
+
     public class EnergyConsumer
     {
         public string Id { get; set; } = "";
         public string Name { get; set; } = "";
+
+        /// <summary>
+        /// Per-consumer operating mode:
+        ///  - Auto: managed by EMS autarky dispatch.
+        ///  - FullPower: unrestricted full power override (ignores grid import and GridMaxImportKw).
+        ///  - Off: optional tier paused (0 kW optional / BasePowerKw only).
+        /// </summary>
+        public ConsumerControlMode Mode { get; set; } = ConsumerControlMode.Auto;
 
         // ── Tier 1: Uncontrollable Base Tier ──────────────────────────────────
         /// <summary>
@@ -346,14 +362,16 @@ namespace Pulswerk.Ems
         public const double GridImportDeadbandKw = 0.2;
 
         /// <summary>
-        /// Autarky dispatch: consumers may draw available power as long as the site does
-        /// not import from the grid. PV generation and battery discharge headroom limit
-        /// the optional tier; once both are exhausted, no extra load is allocated.
+        /// Autarky dispatch with per-consumer mode overrides:
+        /// <list type="bullet">
+        ///   <item><see cref="ConsumerControlMode.FullPower"/>: full power up to the site <see cref="EnergySourcesConfig.GridMaxImportKw"/> ceiling (allocated by priority).</item>
+        ///   <item><see cref="ConsumerControlMode.Off"/>: optional tier paused (base tier only).</item>
+        ///   <item><see cref="ConsumerControlMode.Auto"/>: proportional curtailment on grid import (lowest priority first) and smooth ramp-up within available PV/battery headroom when no grid import occurs.</item>
+        /// </list>
         /// <para>
         /// All power arguments are expected to be <b>already normalized</b> to the pool sign
         /// rule (see <see cref="PowerSignConvention"/>): positive = into the pool (supply),
-        /// negative = out of the pool (sink). PV/battery only matter insofar as they keep
-        /// the grid import at zero — no explicit surplus calculation is needed.
+        /// negative = out of the pool (sink).
         /// </para>
         /// </summary>
         public static void Dispatch(
@@ -366,99 +384,212 @@ namespace Pulswerk.Ems
         {
             if (consumers == null || consumers.Count == 0) return;
 
-            // Pool rule: grid positive = import (into pool).
+            // Pool rule: grid positive = import (into pool), negative = export (out of pool).
             double gridImportKw = PowerSignConvention.SupplyPart(gridPowerKw);
+            double gridExportKw = PowerSignConvention.SinkPart(gridPowerKw, GridImportDeadbandKw);
             bool curtail = gridImportKw > GridImportDeadbandKw;
 
-            double availableSourceHeadroomKw = double.PositiveInfinity;
-            if (sources?.HasBattery == true)
-            {
-                bool aboveReserve = batterySocPct > sources.BatteryMinSocPct;
-                double currentDischargeKw = PowerSignConvention.SupplyPart(batteryPowerKw, GridImportDeadbandKw);
-                double batteryHeadroomKw = aboveReserve
-                    ? Math.Max(0.0, sources.BatteryMaxDischargeKw - currentDischargeKw)
-                    : 0.0;
-                availableSourceHeadroomKw = PowerSignConvention.SupplyPart(pvPowerKw, GridImportDeadbandKw) + batteryHeadroomKw;
-            }
-
-            // Classify consumers.
-            var controllable = new List<EnergyConsumer>();
+            // Classify consumers and handle non-Auto modes immediately.
+            var fullPowerConsumers = new List<EnergyConsumer>();
+            var autoConsumers = new List<EnergyConsumer>();
             foreach (var consumer in consumers)
             {
                 if (!consumer.HasOptionalTier || consumer.MaxOptionalKw <= 0.0)
                 {
                     // Uncontrollable loads cannot be dispatched; report measured/base draw.
                     consumer.AllocatedOptionalKw = 0.0;
-                    consumer.AllocatedPowerKw = Math.Max(consumer.BasePowerKw, consumer.ActualPowerKw);
+                    consumer.AllocatedPowerKw = Math.Round(Math.Max(consumer.BasePowerKw, consumer.ActualPowerKw), 2);
                     consumer.UnusedPowerKw = 0.0;
                     consumer.IsActivelyDemanding = false;
                     consumer.Status = "Uncontrollable Load";
+                    continue;
                 }
-                else
-                {
-                    controllable.Add(consumer);
-                }
-            }
 
-            double remainingSourceHeadroomKw = availableSourceHeadroomKw;
-            foreach (var consumer in controllable.OrderBy(c => c.Priority))
-            {
                 double actualOpt = Math.Max(0.0, consumer.ActualPowerKw - consumer.BasePowerKw);
                 consumer.IsActivelyDemanding = actualOpt > Math.Max(0.1, consumer.StandbyOptionalKw);
 
-                // Guaranteed minimum optional tier (e.g. 1.38 kW = 6A 1-phase EV charging).
-                // Kept alive even during grid-import curtailment so consumers do not drop
-                // out entirely; only consumers without a minimum fall to zero.
-                double guaranteedOpt = Math.Min(
-                    Math.Max(0.0, consumer.MinOptionalKw),
-                    Math.Max(0.0, consumer.MaxOptionalKw));
-
-                if (curtail)
+                if (consumer.Mode == ConsumerControlMode.FullPower)
                 {
-                    // Grid import: controllable consumers drop to their guaranteed minimum
-                    // tier (0 if none configured). The uncontrollable base tier keeps running.
-                    consumer.AllocatedOptionalKw = Math.Round(guaranteedOpt, 2);
-                    consumer.AllocatedPowerKw = Math.Round(consumer.BasePowerKw + guaranteedOpt, 2);
+                    fullPowerConsumers.Add(consumer);
+                    continue;
+                }
+
+                if (consumer.Mode == ConsumerControlMode.Off)
+                {
+                    consumer.AllocatedOptionalKw = 0.0;
+                    consumer.AllocatedPowerKw = Math.Round(consumer.BasePowerKw, 2);
                     consumer.UnusedPowerKw = 0.0;
-                    consumer.Status = guaranteedOpt > 0.0
+                    consumer.Status = "Off (Manual)";
+                    continue;
+                }
+
+                autoConsumers.Add(consumer);
+            }
+
+            // FullPower consumers: grant maximum power in priority order while obeying
+            // sources.GridMaxImportKw (contract/fuse ceiling).
+            if (fullPowerConsumers.Count > 0)
+            {
+                double totalFullActualOptKw = fullPowerConsumers.Sum(c => Math.Max(0.0, c.ActualPowerKw - c.BasePowerKw));
+                double remainingGridBudgetKw = (sources != null && sources.GridMaxImportKw > 0.0)
+                    ? Math.Max(0.0, totalFullActualOptKw + (sources.GridMaxImportKw - gridPowerKw))
+                    : double.PositiveInfinity;
+
+                foreach (var consumer in fullPowerConsumers.OrderBy(c => c.Priority))
+                {
+                    double desiredFullPowerKw = Math.Max(consumer.MaxPowerKw, consumer.BasePowerKw + consumer.MaxOptionalKw);
+                    double desiredFullOptKw = Math.Max(0.0, desiredFullPowerKw - consumer.BasePowerKw);
+                    double grantedOptKw = Math.Min(desiredFullOptKw, remainingGridBudgetKw);
+
+                    if (!double.IsPositiveInfinity(remainingGridBudgetKw))
+                    {
+                        remainingGridBudgetKw = Math.Max(0.0, remainingGridBudgetKw - grantedOptKw);
+                    }
+
+                    consumer.AllocatedOptionalKw = Math.Round(grantedOptKw, 2);
+                    consumer.AllocatedPowerKw = Math.Round(consumer.BasePowerKw + grantedOptKw, 2);
+                    consumer.UnusedPowerKw = 0.0;
+                    consumer.Status = grantedOptKw < desiredFullOptKw - 0.01
+                        ? "Full Power (Grid Limited)"
+                        : "Full Power (Override)";
+                }
+            }
+
+            if (autoConsumers.Count == 0) return;
+
+            if (curtail)
+            {
+                // Proportional curtailment: shed only the excess grid import, starting with the
+                // lowest-priority Auto consumers first, down to each consumer's guaranteed minimum.
+                double remainingExcessKw = gridImportKw;
+                foreach (var consumer in autoConsumers.OrderByDescending(c => c.Priority))
+                {
+                    double actualOpt = Math.Max(0.0, consumer.ActualPowerKw - consumer.BasePowerKw);
+                    double guaranteedOpt = Math.Min(
+                        Math.Max(0.0, consumer.MinOptionalKw),
+                        Math.Max(0.0, consumer.MaxOptionalKw));
+
+                    if (!consumer.IsActivelyDemanding)
+                    {
+                        // Idle consumers drop to their guaranteed minimum during grid import
+                        // without consuming the excess-shedding budget (they are not drawing power).
+                        consumer.AllocatedOptionalKw = Math.Round(guaranteedOpt, 2);
+                        consumer.AllocatedPowerKw = Math.Round(consumer.BasePowerKw + guaranteedOpt, 2);
+                        consumer.UnusedPowerKw = 0.0;
+                        consumer.Status = guaranteedOpt > 0.0
+                            ? $"Grid Import Curtailment (Min {guaranteedOpt.ToString("F2", CultureInfo.InvariantCulture)} kW)"
+                            : "Grid Import Curtailment";
+                        continue;
+                    }
+
+                    // Anchor curtailment to the lower of current allocation (if set) and actual draw
+                    // so cutting power actually reduces grid import instead of trimming unused headroom.
+                    double currentOpt = consumer.AllocatedOptionalKw > 0.0
+                        ? Math.Min(consumer.AllocatedOptionalKw, actualOpt)
+                        : actualOpt;
+
+                    if (remainingExcessKw <= 0.0)
+                    {
+                        // Lower-priority consumers already absorbed the entire grid import excess.
+                        double holdOpt = Math.Max(guaranteedOpt, currentOpt);
+                        consumer.AllocatedOptionalKw = Math.Round(holdOpt, 2);
+                        consumer.AllocatedPowerKw = Math.Round(consumer.BasePowerKw + holdOpt, 2);
+                        consumer.UnusedPowerKw = 0.0;
+                        consumer.Status = "Autarky (Holding)";
+                        continue;
+                    }
+
+                    double reducible = Math.Max(0.0, currentOpt - guaranteedOpt);
+                    double cut = Math.Min(reducible, remainingExcessKw);
+                    double newOpt = Math.Max(guaranteedOpt, currentOpt - cut);
+                    remainingExcessKw = Math.Max(0.0, remainingExcessKw - cut);
+
+                    consumer.AllocatedOptionalKw = Math.Round(newOpt, 2);
+                    consumer.AllocatedPowerKw = Math.Round(consumer.BasePowerKw + newOpt, 2);
+                    consumer.UnusedPowerKw = 0.0;
+                    consumer.Status = guaranteedOpt > 0.0 && Math.Abs(newOpt - guaranteedOpt) < 0.01
                         ? $"Grid Import Curtailment (Min {guaranteedOpt.ToString("F2", CultureInfo.InvariantCulture)} kW)"
                         : "Grid Import Curtailment";
                 }
+                return;
+            }
+
+            // Autarky (no grid import): compute the total optional power budget available for
+            // Auto consumers from the site energy balance:
+            //   maxTotalAutoOpt = currentAutoActualOpt + gridExport + batteryAdditionalHeadroom
+            // This avoids starving consumers that are already drawing from the battery.
+            double totalAutoActualOptKw = autoConsumers.Sum(c => Math.Max(0.0, c.ActualPowerKw - c.BasePowerKw));
+            double remainingBudgetKw;
+            if (sources?.HasBattery == true)
+            {
+                bool aboveReserve = batterySocPct > sources.BatteryMinSocPct;
+                double maxAllowedDischargeKw = aboveReserve ? sources.BatteryMaxDischargeKw : 0.0;
+                // When battery is charging (batteryPowerKw < 0), keep BatteryMinReserveKw in reserve.
+                double effectiveBatteryKw = batteryPowerKw < -GridImportDeadbandKw
+                    ? Math.Min(0.0, batteryPowerKw + sources.BatteryMinReserveKw)
+                    : PowerSignConvention.SupplyPart(batteryPowerKw, GridImportDeadbandKw);
+                double batteryAdditionalHeadroomKw = Math.Max(0.0, maxAllowedDischargeKw - effectiveBatteryKw);
+                remainingBudgetKw = Math.Max(0.0, totalAutoActualOptKw + gridExportKw + batteryAdditionalHeadroomKw);
+            }
+            else
+            {
+                // Without a battery: if exporting, allow ramping into the export surplus;
+                // if grid is idle (0 kW) and PV is generating, allow controlled ramp probing.
+                remainingBudgetKw = gridExportKw > 0.0
+                    ? totalAutoActualOptKw + gridExportKw
+                    : double.PositiveInfinity;
+            }
+
+            foreach (var consumer in autoConsumers.OrderBy(c => c.Priority))
+            {
+                double guaranteedOpt = Math.Min(
+                    Math.Max(0.0, consumer.MinOptionalKw),
+                    Math.Max(0.0, consumer.MaxOptionalKw));
+                double physicalMaxOpt = Math.Min(
+                    consumer.MaxOptionalKw,
+                    Math.Max(0.0, consumer.MaxPowerKw - consumer.BasePowerKw));
+
+                double requestedOpt;
+                if (consumer.IsActivelyDemanding)
+                {
+                    double step = physicalMaxOpt * Math.Max(0.0, consumer.RampPercentPerCycle) / 100.0;
+                    requestedOpt = consumer.AllocatedOptionalKw >= guaranteedOpt &&
+                        (consumer.AllocatedOptionalKw > 0.0 || guaranteedOpt > 0.0)
+                        ? consumer.AllocatedOptionalKw + step
+                        : guaranteedOpt > 0.0
+                            ? guaranteedOpt
+                            : step;
+                }
                 else
                 {
-                    // Autarky: consume one shared source budget in priority order.
-                    double physicalMaxOpt = Math.Min(
-                        consumer.MaxOptionalKw,
-                        Math.Max(0.0, consumer.MaxPowerKw - consumer.BasePowerKw));
-                    double requestedOpt = guaranteedOpt;
-                    if (consumer.IsActivelyDemanding)
-                    {
-                        double step = physicalMaxOpt * Math.Max(0.0, consumer.RampPercentPerCycle) / 100.0;
-                        requestedOpt = consumer.AllocatedOptionalKw >= guaranteedOpt &&
-                            (consumer.AllocatedOptionalKw > 0.0 || guaranteedOpt > 0.0)
-                            ? consumer.AllocatedOptionalKw + step
-                            : guaranteedOpt > 0.0
-                                ? guaranteedOpt
-                                : step;
-                    }
-
-                    double sourceAvailableKw = remainingSourceHeadroomKw;
-                    double maxOpt = Math.Min(physicalMaxOpt, requestedOpt);
-                    maxOpt = Math.Min(maxOpt, remainingSourceHeadroomKw);
-                    if (!double.IsPositiveInfinity(remainingSourceHeadroomKw))
-                    {
-                        remainingSourceHeadroomKw = Math.Max(0.0, remainingSourceHeadroomKw - maxOpt);
-                    }
-                    consumer.AllocatedOptionalKw = Math.Round(maxOpt, 2);
-                    consumer.AllocatedPowerKw = Math.Round(consumer.BasePowerKw + maxOpt, 2);
-                    consumer.UnusedPowerKw = 0.0;
-                    bool sourceLimited = maxOpt < physicalMaxOpt && sourceAvailableKw < physicalMaxOpt;
-                    consumer.Status = sourceLimited
-                        ? "Autarky (Source Limited)"
-                        : consumer.IsActivelyDemanding
-                            ? "Autarky (Unrestricted)"
-                            : "Ready (Autarky)";
+                    // Idle consumer: offer enough readiness power (MinOptionalKw, StandbyOptionalKw,
+                    // or 1.38 kW EV minimum) when source headroom exists so a newly plugged-in car
+                    // is not deadlocked at 0 A.
+                    double readinessFloor = guaranteedOpt > 0.0
+                        ? guaranteedOpt
+                        : consumer.StandbyOptionalKw > 0.0
+                            ? consumer.StandbyOptionalKw
+                            : Math.Min(physicalMaxOpt, 1.38);
+                    requestedOpt = remainingBudgetKw >= readinessFloor ? readinessFloor : guaranteedOpt;
                 }
+
+                double sourceAvailableKw = remainingBudgetKw;
+                double maxOpt = Math.Min(physicalMaxOpt, requestedOpt);
+                maxOpt = Math.Min(maxOpt, remainingBudgetKw);
+                if (!double.IsPositiveInfinity(remainingBudgetKw))
+                {
+                    remainingBudgetKw = Math.Max(0.0, remainingBudgetKw - maxOpt);
+                }
+
+                consumer.AllocatedOptionalKw = Math.Round(maxOpt, 2);
+                consumer.AllocatedPowerKw = Math.Round(consumer.BasePowerKw + maxOpt, 2);
+                consumer.UnusedPowerKw = 0.0;
+                bool sourceLimited = maxOpt < physicalMaxOpt && sourceAvailableKw < physicalMaxOpt;
+                consumer.Status = sourceLimited
+                    ? "Autarky (Source Limited)"
+                    : consumer.IsActivelyDemanding
+                        ? "Autarky (Unrestricted)"
+                        : "Ready (Autarky)";
             }
         }
     }
@@ -681,6 +812,36 @@ namespace Pulswerk.Ems
         public void Configure(EnergySourcesConfig sources)
         {
             SourcesConfig = sources;
+        }
+
+        public async Task<EnergyConsumer?> SetConsumerModeAsync(string consumerId, ConsumerControlMode mode)
+        {
+            var consumer = Consumers.FirstOrDefault(c => c.Id.Equals(consumerId, StringComparison.OrdinalIgnoreCase));
+            if (consumer == null) return null;
+
+            consumer.Mode = mode;
+            // Force immediate re-write on the next dispatch evaluation.
+            consumer.LastWrittenSetpointKw = -1.0;
+            consumer.LastWrittenUtc = DateTime.MinValue;
+
+            if (_billingStore != null)
+            {
+                _billingStore.SetSetting("energy_consumers_config", JsonSerializer.Serialize(Consumers));
+            }
+
+            AddLog($"[{consumer.Name}] Mode switched to {mode}.", mode.ToString());
+            Log.Info($"[EnergyControl] [{consumer.Name}] Control mode changed to {mode}.");
+
+            if (Enabled)
+            {
+                await EvaluateDispatchAsync();
+            }
+            else
+            {
+                PublishTelemetries();
+            }
+
+            return consumer;
         }
 
         public void SaveConfiguration(bool enabled, EnergySourcesConfig sources, List<EnergyConsumer> consumers)
@@ -1214,14 +1375,13 @@ namespace Pulswerk.Ems
                 // Negative = unrestricted (no charging profile limit).
                 if (c.LastWrittenSetpointKw < 0.0 && (now - c.LastWrittenUtc).TotalSeconds < 60) continue;
 
-                c.LastWrittenSetpointKw = -1.0;
-                c.LastWrittenUtc = now;
-
                 try
                 {
                     var result = await _telemetryWriter(c.ForcePowerKey, -1.0);
                     if (result.Success)
                     {
+                        c.LastWrittenSetpointKw = -1.0;
+                        c.LastWrittenUtc = now;
                         AddLog($"[{c.Name}] EMS disabled: released charge limit.", "Disabled");
                     }
                     else
@@ -1292,14 +1452,13 @@ namespace Pulswerk.Ems
 
                 if (setpointChanged || refreshHeartbeat)
                 {
-                    consumer.LastWrittenSetpointKw = writeValue;
-                    consumer.LastWrittenUtc = now;
-
                     try
                     {
                         var result = await _telemetryWriter(consumer.ForcePowerKey, writeValue);
                         if (result.Success)
                         {
+                            consumer.LastWrittenSetpointKw = writeValue;
+                            consumer.LastWrittenUtc = now;
                             AddLog($"[{consumer.Name}] Set force_power = {writeValue:F2} kW.", consumer.Status);
                             Log.Info($"[EnergyControl] [{consumer.Name}] Set {consumer.ForcePowerKey} = {writeValue} kW ({consumer.Status})");
                         }
