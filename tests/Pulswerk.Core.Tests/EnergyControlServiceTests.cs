@@ -352,6 +352,31 @@ namespace Pulswerk.Core.Tests
         }
 
         [Fact]
+        public void Dispatch_FullPowerMode_WithBasePowerAboveActual_DoesNotExceedGridMaxImportKw()
+        {
+            var sources = CreateDefaultSources(gridLimit: 10.0);
+            var wallbox = new EnergyConsumer
+            {
+                Id = "lp1",
+                Name = "Wallbox LP1",
+                Mode = ConsumerControlMode.FullPower,
+                HasOptionalTier = true,
+                BasePowerKw = 4.0,
+                MaxOptionalKw = 7.0,
+                MaxPowerKw = 22.0,
+                ActualPowerKw = 0.5
+            };
+
+            // Grid import is 1.7 kW (1.2 kW house + 0.5 kW LP1) under a 10.0 kW ceiling.
+            // LP1's total allowed power is 0.5 + (10.0 - 1.7) = 8.8 kW (NOT 4.0 + 8.3 = 12.3 kW).
+            EnergyDispatchEngine.Dispatch(sources, gridPowerKw: 1.7, pvPowerKw: 0.0, batteryPowerKw: 0.0, batterySocPct: 0.0, new[] { wallbox });
+
+            Assert.Equal(8.8, wallbox.AllocatedPowerKw);
+            Assert.Equal(4.8, wallbox.AllocatedOptionalKw);
+            Assert.Equal("Full Power (Grid Limited)", wallbox.Status);
+        }
+
+        [Fact]
         public void Dispatch_FullPowerMode_GrantsFullPowerWithinGridMaxImportKw()
         {
             var sources = CreateDefaultSources(gridLimit: 15.0);

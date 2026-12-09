@@ -429,30 +429,32 @@ namespace Pulswerk.Ems
                 autoConsumers.Add(consumer);
             }
 
-            // FullPower consumers: grant maximum power in priority order while obeying
+            // FullPower consumers: grant maximum TOTAL power in priority order while obeying
             // sources.GridMaxImportKw (contract/fuse ceiling).
+            // Budget is total power (not just optional tier) so BasePowerKw is never added on top
+            // of the remaining grid headroom when ActualPowerKw < BasePowerKw.
             if (fullPowerConsumers.Count > 0)
             {
-                double totalFullActualOptKw = fullPowerConsumers.Sum(c => Math.Max(0.0, c.ActualPowerKw - c.BasePowerKw));
+                double totalFullActualKw = fullPowerConsumers.Sum(c => Math.Max(0.0, c.ActualPowerKw));
                 double remainingGridBudgetKw = (sources != null && sources.GridMaxImportKw > 0.0)
-                    ? Math.Max(0.0, totalFullActualOptKw + (sources.GridMaxImportKw - gridPowerKw))
+                    ? Math.Max(0.0, totalFullActualKw + (sources.GridMaxImportKw - gridPowerKw))
                     : double.PositiveInfinity;
 
                 foreach (var consumer in fullPowerConsumers.OrderBy(c => c.Priority))
                 {
                     double desiredFullPowerKw = Math.Max(consumer.MaxPowerKw, consumer.BasePowerKw + consumer.MaxOptionalKw);
-                    double desiredFullOptKw = Math.Max(0.0, desiredFullPowerKw - consumer.BasePowerKw);
-                    double grantedOptKw = Math.Min(desiredFullOptKw, remainingGridBudgetKw);
+                    double grantedTotalKw = Math.Min(desiredFullPowerKw, remainingGridBudgetKw);
 
                     if (!double.IsPositiveInfinity(remainingGridBudgetKw))
                     {
-                        remainingGridBudgetKw = Math.Max(0.0, remainingGridBudgetKw - grantedOptKw);
+                        remainingGridBudgetKw = Math.Max(0.0, remainingGridBudgetKw - grantedTotalKw);
                     }
 
+                    double grantedOptKw = Math.Max(0.0, grantedTotalKw - consumer.BasePowerKw);
                     consumer.AllocatedOptionalKw = Math.Round(grantedOptKw, 2);
-                    consumer.AllocatedPowerKw = Math.Round(consumer.BasePowerKw + grantedOptKw, 2);
+                    consumer.AllocatedPowerKw = Math.Round(grantedTotalKw, 2);
                     consumer.UnusedPowerKw = 0.0;
-                    consumer.Status = grantedOptKw < desiredFullOptKw - 0.01
+                    consumer.Status = grantedTotalKw < desiredFullPowerKw - 0.01
                         ? "Full Power (Grid Limited)"
                         : "Full Power (Override)";
                 }
