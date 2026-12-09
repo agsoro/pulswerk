@@ -207,7 +207,7 @@ export function TenantsTab({ tenants, customers, onChanged }: TenantsTabProps) {
                                                                     (e.target as HTMLSelectElement).value
                                                                 )
                                                             }
-                                                            class="form-input w-full max-w-[180px]"
+                                                            class="form-select w-full max-w-[180px]"
                                                         >
                                                             {customerOptions}
                                                         </select>
@@ -523,7 +523,7 @@ export function TenantsTab({ tenants, customers, onChanged }: TenantsTabProps) {
                                     customerId: (e.target as HTMLSelectElement).value,
                                 })
                             }
-                            class="form-input"
+                            class="form-select"
                         >
                             {customerOptions}
                         </select>

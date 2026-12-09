@@ -129,7 +129,7 @@ export function RfidsTab({ rfids, customers, onChanged }: RfidsTabProps) {
                                                                 (e.target as HTMLSelectElement).value
                                                             )
                                                         }
-                                                        class="form-input w-full max-w-[200px]"
+                                                        class="form-select w-full max-w-[200px]"
                                                     >
                                                         {customerOptions}
                                                     </select>
@@ -241,7 +241,7 @@ export function RfidsTab({ rfids, customers, onChanged }: RfidsTabProps) {
                             onChange={(e) =>
                                 setNewRfid({ ...newRfid, customerId: (e.target as HTMLSelectElement).value })
                             }
-                            class="form-input"
+                            class="form-select"
                         >
                             {customerOptions}
                         </select>
