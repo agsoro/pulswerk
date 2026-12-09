@@ -229,6 +229,11 @@ export function WallboxesPage() {
         setShowStartModal(wbId);
     };
 
+    const openTelemetryDetails = (key: string) => {
+        const win = window as unknown as { openTelemetryDetails?: (k: string) => void };
+        win.openTelemetryDetails?.(key);
+    };
+
     const getStatusVariant = (status: string) =>
         status === 'Charging'
             ? ('warning' as const)
@@ -457,7 +462,14 @@ export function WallboxesPage() {
                                                                     </StatusBadge>
                                                                 </td>
                                                                 <td class="text-right font-mono font-bold text-sky-400 tabular-nums">
-                                                                    {wb.power.toFixed(2)} kW
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => openTelemetryDetails(`${wb.id}_power`)}
+                                                                        title={`${wb.name} – ${t('wb_power')}`}
+                                                                        class="font-mono font-bold text-sky-400 hover:text-sky-300 hover:underline underline-offset-2 cursor-pointer transition-colors"
+                                                                    >
+                                                                        {wb.power.toFixed(2)} kW
+                                                                    </button>
                                                                 </td>
                                                                 <td class="text-right font-mono text-slate-200 tabular-nums">
                                                                     {wb.energyImport.toFixed(1)} kWh
@@ -605,9 +617,14 @@ export function WallboxesPage() {
                                                                 >
                                                                     {wb.status}
                                                                 </StatusBadge>
-                                                                <span class="text-base font-black text-sky-400 font-mono tabular-nums">
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => openTelemetryDetails(`${wb.id}_power`)}
+                                                                    title={`${wb.name} – ${t('wb_power')}`}
+                                                                    class="text-base font-black text-sky-400 hover:text-sky-300 hover:underline underline-offset-2 font-mono tabular-nums cursor-pointer transition-colors"
+                                                                >
                                                                     {wb.power.toFixed(2)} kW
-                                                                </span>
+                                                                </button>
                                                             </div>
 
                                                             {/* User + Energy compact 2-col row */}
@@ -633,30 +650,39 @@ export function WallboxesPage() {
                                                                 </div>
                                                             </div>
 
-                                                            {/* Electrical telemetry + optional compact charge bar */}
+                                                            {/* Electrical telemetry + persistent charge bar (keeps card height stable) */}
                                                             <div class="flex items-center justify-between gap-2 text-[11px] text-slate-400 font-mono tabular-nums">
                                                                 <span>
                                                                     {wb.current.toFixed(1)} A ·{' '}
                                                                     {wb.voltage.toFixed(0)} V · {wb.phases || 3}P
                                                                 </span>
-                                                                {wb.status === 'Charging' && (
-                                                                    <span class="text-amber-400 font-semibold">
-                                                                        {chargePct.toFixed(0)}%
-                                                                    </span>
-                                                                )}
+                                                                <span
+                                                                    class={
+                                                                        wb.status === 'Charging'
+                                                                            ? 'text-amber-400 font-semibold'
+                                                                            : 'text-slate-600 font-semibold'
+                                                                    }
+                                                                >
+                                                                    {wb.status === 'Charging'
+                                                                        ? `${chargePct.toFixed(0)}%`
+                                                                        : '0%'}
+                                                                </span>
                                                             </div>
-                                                            {wb.status === 'Charging' && (
-                                                                <div class="w-full bg-slate-900 rounded-full h-1.5 overflow-hidden border border-slate-700/50">
-                                                                    <div
-                                                                        class="bg-gradient-to-r from-amber-500 to-yellow-400 h-full rounded-full transition-all duration-500"
-                                                                        style={{ width: `${chargePct}%` }}
-                                                                    ></div>
-                                                                </div>
-                                                            )}
+                                                            <div class="w-full bg-slate-900 rounded-full h-1.5 overflow-hidden border border-slate-700/50">
+                                                                <div
+                                                                    class="bg-gradient-to-r from-amber-500 to-yellow-400 h-full rounded-full transition-all duration-500"
+                                                                    style={{
+                                                                        width:
+                                                                            wb.status === 'Charging'
+                                                                                ? `${chargePct}%`
+                                                                                : '0%',
+                                                                    }}
+                                                                ></div>
+                                                            </div>
 
                                                             {/* EMS Mode Switch: Auto / Full Power / Off */}
                                                             {wb.emsConsumerId && (
-                                                                <div class="flex items-center gap-1 pt-1.5 border-t border-slate-700/40">
+                                                                <div class="mt-auto flex items-center gap-1 pt-1.5 border-t border-slate-700/40">
                                                                     {(
                                                                         [
                                                                             { key: 'Auto' as const, label: t('ems_mode_auto'), icon: 'fa-sun', active: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' },

@@ -1124,53 +1124,48 @@ namespace Pulswerk.Drivers.Ocpp
 
                 int targetConnector = connectorId > 0 ? connectorId : 1;
 
-                if (maxCurrentAmps < DefaultMaxCurrentAmps)
-                {
-                    // Drop a lingering TxProfile (stackLevel 10) from a previous transaction so the
-                    // new, lower limit is not overridden by a stale profile.
-                    await ClearChargingProfileAsync(chargePointId, targetConnector, "TxProfile", 10);
-                }
-
-                // If unrestricted (16A), remove every profile this service owns on the exact
-                // connector where each profile was installed.
-                if (maxCurrentAmps >= DefaultMaxCurrentAmps)
-                {
-                    await ClearChargingProfileAsync(chargePointId, 0, "ChargePointMaxProfile", 1);
-                    await ClearChargingProfileAsync(chargePointId, targetConnector, "TxDefaultProfile", 1);
-                    await ClearChargingProfileAsync(chargePointId, targetConnector, "TxProfile", 10);
-                }
+                // OCPP 1.6 replaces any existing profile with the same chargingProfileId /
+                // stackLevel / purpose atomically on SetChargingProfile, so we do not send
+                // redundant ClearChargingProfile calls before overwriting the same slots.
+                // If the charger times out or disconnects on any call, abort immediately
+                // rather than stacking multiple 10-second timeouts.
 
                 // 1. Send ChargePointMaxProfile on connectorId: 0 (takes effect immediately across the hardware)
-                bool okMax = await SendChargingProfileMessageAsync(
+                var maxResult = await SendChargingProfileMessageAsync(
                     chargePointId,
                     connectorId: 0,
                     profileId: 1,
-                    stackLevel: 1,
+                    stackLevel: 0,
                     purpose: "ChargePointMaxProfile",
                     kind: "Absolute",
                     limitAmps: maxCurrentAmps,
                     phases: phases);
+                if (maxResult is ChargingProfileCallOutcome.TimedOut or ChargingProfileCallOutcome.Disconnected)
+                    return false;
 
                 // 2. Send TxDefaultProfile on connectorId (serves as default for upcoming transactions)
-                bool okDefault = await SendChargingProfileMessageAsync(
+                var defaultResult = await SendChargingProfileMessageAsync(
                     chargePointId,
                     connectorId: targetConnector,
                     profileId: 2,
-                    stackLevel: 1,
+                    stackLevel: 0,
                     purpose: "TxDefaultProfile",
                     kind: "Absolute",
                     limitAmps: maxCurrentAmps,
                     phases: phases);
+                if (defaultResult is ChargingProfileCallOutcome.TimedOut or ChargingProfileCallOutcome.Disconnected)
+                    return false;
 
                 // 3. If a transaction is actively ongoing, send TxProfile (required by OCPP 1.6 for live sessions)
-                bool okTx = true;
+                // Use stackLevel 1 (not 10) so chargers with low ChargeProfileMaxStackLevel (e.g. 1..3) apply it.
+                var txResult = ChargingProfileCallOutcome.Accepted;
                 if (activeTxId.HasValue)
                 {
-                    okTx = await SendChargingProfileMessageAsync(
+                    txResult = await SendChargingProfileMessageAsync(
                         chargePointId,
                         connectorId: targetConnector,
                         profileId: 3,
-                        stackLevel: 10,
+                        stackLevel: 1,
                         purpose: "TxProfile",
                         kind: "Relative",
                         limitAmps: maxCurrentAmps,
@@ -1178,12 +1173,95 @@ namespace Pulswerk.Drivers.Ocpp
                         transactionId: activeTxId.Value);
                 }
 
-                return okMax && okDefault && okTx;
+                return maxResult == ChargingProfileCallOutcome.Accepted &&
+                       defaultResult == ChargingProfileCallOutcome.Accepted &&
+                       txResult == ChargingProfileCallOutcome.Accepted;
             }
             finally
             {
                 profileLock.Release();
             }
+        }
+
+        private enum ChargingProfileCallOutcome
+        {
+            Accepted,
+            Rejected,
+            TimedOut,
+            Disconnected
+        }
+
+        /// <summary>
+        /// Builds an OCPP 1.6-J <c>SetChargingProfile</c> payload object.
+        /// Includes <c>numberPhases</c> so 1-phase limits (e.g. 16A 1ph = 3.68 kW) are not
+        /// interpreted as 3-phase (11 kW), and includes <c>startSchedule</c> on <c>Absolute</c>
+        /// profiles as expected by strict OCPP 1.6 charge points.
+        /// </summary>
+        public static object BuildChargingProfilePayload(
+            int connectorId,
+            int profileId,
+            int stackLevel,
+            string purpose,
+            string kind,
+            double limitAmps,
+            int phases,
+            int? transactionId = null,
+            DateTime? nowUtc = null)
+        {
+            var period = new[]
+            {
+                new
+                {
+                    startPeriod = 0,
+                    limit = Math.Round(limitAmps, 1),
+                    numberPhases = Math.Clamp(phases, 1, MaxPhases)
+                }
+            };
+
+            // Backdate Absolute startSchedule slightly so minor clock skew on the charger
+            // (e.g. charger clock 1-2 s behind server UTC) never puts startSchedule in the future.
+            object schedule = string.Equals(kind, "Absolute", StringComparison.OrdinalIgnoreCase)
+                ? new
+                {
+                    startSchedule = (nowUtc ?? DateTime.UtcNow).AddMinutes(-5).ToString("yyyy-MM-ddTHH:mm:ssZ"),
+                    chargingRateUnit = "A",
+                    chargingSchedulePeriod = period
+                }
+                : new
+                {
+                    chargingRateUnit = "A",
+                    chargingSchedulePeriod = period
+                };
+
+            if (transactionId.HasValue)
+            {
+                return new
+                {
+                    connectorId = connectorId,
+                    csChargingProfiles = new
+                    {
+                        chargingProfileId = profileId,
+                        stackLevel = stackLevel,
+                        chargingProfilePurpose = purpose,
+                        chargingProfileKind = kind,
+                        transactionId = transactionId.Value,
+                        chargingSchedule = schedule
+                    }
+                };
+            }
+
+            return new
+            {
+                connectorId = connectorId,
+                csChargingProfiles = new
+                {
+                    chargingProfileId = profileId,
+                    stackLevel = stackLevel,
+                    chargingProfilePurpose = purpose,
+                    chargingProfileKind = kind,
+                    chargingSchedule = schedule
+                }
+            };
         }
 
         /// <summary>
@@ -1225,7 +1303,7 @@ namespace Pulswerk.Drivers.Ocpp
             }
         }
 
-        private async Task<bool> SendChargingProfileMessageAsync(
+        private async Task<ChargingProfileCallOutcome> SendChargingProfileMessageAsync(
             string chargePointId,
             int connectorId,
             int profileId,
@@ -1237,52 +1315,15 @@ namespace Pulswerk.Drivers.Ocpp
             int? transactionId = null)
         {
             string messageId = Guid.NewGuid().ToString("N")[..8];
-            object profile;
-            if (transactionId.HasValue)
-            {
-                profile = new
-                {
-                    connectorId = connectorId,
-                    csChargingProfiles = new
-                    {
-                        chargingProfileId = profileId,
-                        stackLevel = stackLevel,
-                        chargingProfilePurpose = purpose,
-                        chargingProfileKind = kind,
-                        transactionId = transactionId.Value,
-                        chargingSchedule = new
-                        {
-                            chargingRateUnit = "A",
-                            chargingSchedulePeriod = new[]
-                            {
-                                new { startPeriod = 0, limit = Math.Round(limitAmps, 1) }
-                            }
-                        }
-                    }
-                };
-            }
-            else
-            {
-                profile = new
-                {
-                    connectorId = connectorId,
-                    csChargingProfiles = new
-                    {
-                        chargingProfileId = profileId,
-                        stackLevel = stackLevel,
-                        chargingProfilePurpose = purpose,
-                        chargingProfileKind = kind,
-                        chargingSchedule = new
-                        {
-                            chargingRateUnit = "A",
-                            chargingSchedulePeriod = new[]
-                            {
-                                new { startPeriod = 0, limit = Math.Round(limitAmps, 1) }
-                            }
-                        }
-                    }
-                };
-            }
+            object profile = BuildChargingProfilePayload(
+                connectorId,
+                profileId,
+                stackLevel,
+                purpose,
+                kind,
+                limitAmps,
+                phases,
+                transactionId);
 
             string ocppMsg = $"[2,\"{messageId}\",\"SetChargingProfile\",{JsonSerializer.Serialize(profile)}]";
             Log.Debug($"[OCPP] [{chargePointId}] Sending SetChargingProfile ({purpose}): {limitAmps}A, {phases}ph on connector {connectorId}" + (transactionId.HasValue ? $", txId={transactionId.Value}" : ""));
@@ -1294,7 +1335,7 @@ namespace Pulswerk.Drivers.Ocpp
             {
                 _pendingCallResults.TryRemove(messageId, out _);
                 Log.Warning($"[OCPP] [{chargePointId}] SetChargingProfile ({purpose}) not sent: charge point is not connected.");
-                return false;
+                return ChargingProfileCallOutcome.Disconnected;
             }
 
             try
@@ -1303,14 +1344,15 @@ namespace Pulswerk.Drivers.Ocpp
                 if (!accepted)
                 {
                     Log.Warning($"[OCPP] [{chargePointId}] SetChargingProfile ({purpose}) was rejected by the charge point.");
+                    return ChargingProfileCallOutcome.Rejected;
                 }
-                return accepted;
+                return ChargingProfileCallOutcome.Accepted;
             }
             catch (TimeoutException)
             {
                 _pendingCallResults.TryRemove(messageId, out _);
                 Log.Warning($"[OCPP] [{chargePointId}] Timed out waiting for SetChargingProfile ({purpose}) response.");
-                return false;
+                return ChargingProfileCallOutcome.TimedOut;
             }
         }
 
@@ -1343,6 +1385,15 @@ namespace Pulswerk.Drivers.Ocpp
             var payload = new { key = key, value = value };
             string ocppMsg = $"[2,\"{messageId}\",\"ChangeConfiguration\",{JsonSerializer.Serialize(payload)}]";
             Log.Debug($"[OCPP] [{chargePointId}] Sending ChangeConfiguration: {key}={value}");
+            return await SendMessageAsync(chargePointId, ocppMsg);
+        }
+
+        public async Task<bool> GetConfigurationAsync(string chargePointId, string[] keys)
+        {
+            string messageId = Guid.NewGuid().ToString("N")[..8];
+            var payload = new { key = keys };
+            string ocppMsg = $"[2,\"{messageId}\",\"GetConfiguration\",{JsonSerializer.Serialize(payload)}]";
+            Log.Debug($"[OCPP] [{chargePointId}] Sending GetConfiguration: {string.Join(",", keys)}");
             return await SendMessageAsync(chargePointId, ocppMsg);
         }
 
@@ -1380,6 +1431,13 @@ namespace Pulswerk.Drivers.Ocpp
                 await ChangeConfigurationAsync(chargePointId, "StopTxnSampledData", "Energy.Active.Import.Register,Power.Active.Import,Current.Import,Voltage");
                 // 4. Clock-aligned measurands
                 await ChangeConfigurationAsync(chargePointId, "MeterValuesAlignedData", "Energy.Active.Import.Register,Power.Active.Import,Current.Import,Voltage");
+                // 5. Query smart-charging capabilities for diagnostics (logged in CallResult)
+                await GetConfigurationAsync(chargePointId, new[]
+                {
+                    "ChargeProfileMaxStackLevel",
+                    "ChargingScheduleAllowedChargingRateUnit",
+                    "ChargingScheduleMaxPeriods"
+                });
 
                 _configuredGenerations[chargePointId] = generation;
             }

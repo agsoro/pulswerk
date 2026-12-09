@@ -239,6 +239,9 @@ namespace Pulswerk.Ems
         [JsonIgnore]
         public DateTime LastWrittenUtc { get; set; } = DateTime.MinValue;
 
+        [JsonIgnore]
+        public DateTime LastWriteAttemptUtc { get; set; } = DateTime.MinValue;
+
         /// <summary>
         /// Calculated energy consumed over the trailing 24-hour rolling day window in kWh.
         /// </summary>
@@ -823,6 +826,7 @@ namespace Pulswerk.Ems
             // Force immediate re-write on the next dispatch evaluation.
             consumer.LastWrittenSetpointKw = -1.0;
             consumer.LastWrittenUtc = DateTime.MinValue;
+            consumer.LastWriteAttemptUtc = DateTime.MinValue;
 
             if (_billingStore != null)
             {
@@ -1441,38 +1445,23 @@ namespace Pulswerk.Ems
                 LiveBatterySocPct,
                 Consumers);
 
-            // 4. Actuate controllable consumers using the dispatch allocation as the setpoint.
+            // 4. Actuate controllable consumers concurrently so one slow/unresponsive wallbox
+            // does not stall setpoint delivery to other consumers.
             var now = DateTime.UtcNow;
+            var writeTasks = new List<Task>();
             foreach (var consumer in Consumers.Where(c => c.HasOptionalTier && c.MaxOptionalKw > 0.0 && !string.IsNullOrWhiteSpace(c.ForcePowerKey)))
             {
                 double writeValue = Math.Max(0.0, consumer.AllocatedPowerKw);
 
-                bool setpointChanged = Math.Abs(writeValue - consumer.LastWrittenSetpointKw) >= 0.3;
-                bool refreshHeartbeat = (now - consumer.LastWrittenUtc).TotalSeconds >= 60;
-
-                if (setpointChanged || refreshHeartbeat)
+                if (ShouldWriteSetpoint(consumer, writeValue, now))
                 {
-                    try
-                    {
-                        var result = await _telemetryWriter(consumer.ForcePowerKey, writeValue);
-                        if (result.Success)
-                        {
-                            consumer.LastWrittenSetpointKw = writeValue;
-                            consumer.LastWrittenUtc = now;
-                            AddLog($"[{consumer.Name}] Set force_power = {writeValue:F2} kW.", consumer.Status);
-                            Log.Info($"[EnergyControl] [{consumer.Name}] Set {consumer.ForcePowerKey} = {writeValue} kW ({consumer.Status})");
-                        }
-                        else
-                        {
-                            AddLog($"[{consumer.Name}] Failed writing {writeValue} kW to '{consumer.ForcePowerKey}': {result.Error}", "Write Error");
-                            Log.Warning($"[EnergyControl] [{consumer.Name}] Write to '{consumer.ForcePowerKey}' rejected: {result.Error}");
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Error($"[EnergyControl] Write failed for {consumer.ForcePowerKey}: {ex.Message}");
-                    }
+                    consumer.LastWriteAttemptUtc = now;
+                    writeTasks.Add(WriteConsumerSetpointAsync(consumer, writeValue, now));
                 }
+            }
+            if (writeTasks.Count > 0)
+            {
+                await Task.WhenAll(writeTasks);
             }
 
             // 5. Update Rolling 24-hour Energy Calculation
@@ -1510,6 +1499,60 @@ namespace Pulswerk.Ems
                 {
                     try { _billingStore.SetSetting("ems_energy_24h_state", _energyCalc.Serialize()); } catch { }
                 }
+            }
+        }
+
+        /// <summary>
+        /// Decides whether the EMS should send <paramref name="writeValue"/> to
+        /// <paramref name="consumer"/> on this cycle:
+        /// <list type="bullet">
+        ///   <item>Always writes when the setpoint changed by at least 0.3 kW (or has never been written, subject to 60 s failure backoff).</item>
+        ///   <item>Refreshes every 60 s only while the consumer is actively drawing power; idle/full-battery wallboxes already hold their last setpoint.</item>
+        ///   <item>Backs off for 60 s after a failed/timed-out write attempt so an unresponsive charger is not retried every 10 s.</item>
+        /// </list>
+        /// </summary>
+        public static bool ShouldWriteSetpoint(EnergyConsumer consumer, double writeValue, DateTime nowUtc)
+        {
+            bool neverWritten = consumer.LastWrittenSetpointKw < 0.0;
+            bool setpointChanged = neverWritten || Math.Abs(writeValue - consumer.LastWrittenSetpointKw) >= 0.3;
+
+            if (setpointChanged)
+            {
+                if (neverWritten && (nowUtc - consumer.LastWriteAttemptUtc).TotalSeconds < 60)
+                    return false;
+                return true;
+            }
+
+            if ((nowUtc - consumer.LastWriteAttemptUtc).TotalSeconds < 60)
+                return false;
+
+            if (!consumer.IsActivelyDemanding)
+                return false;
+
+            return (nowUtc - consumer.LastWrittenUtc).TotalSeconds >= 60;
+        }
+
+        private async Task WriteConsumerSetpointAsync(EnergyConsumer consumer, double writeValue, DateTime nowUtc)
+        {
+            try
+            {
+                var result = await _telemetryWriter!(consumer.ForcePowerKey, writeValue);
+                if (result.Success)
+                {
+                    consumer.LastWrittenSetpointKw = writeValue;
+                    consumer.LastWrittenUtc = nowUtc;
+                    AddLog($"[{consumer.Name}] Set force_power = {writeValue:F2} kW.", consumer.Status);
+                    Log.Info($"[EnergyControl] [{consumer.Name}] Set {consumer.ForcePowerKey} = {writeValue} kW ({consumer.Status})");
+                }
+                else
+                {
+                    AddLog($"[{consumer.Name}] Failed writing {writeValue} kW to '{consumer.ForcePowerKey}': {result.Error}", "Write Error");
+                    Log.Warning($"[EnergyControl] [{consumer.Name}] Write to '{consumer.ForcePowerKey}' rejected: {result.Error}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"[EnergyControl] Write failed for {consumer.ForcePowerKey}: {ex.Message}");
             }
         }
 

@@ -158,5 +158,56 @@ namespace Pulswerk.Drivers.Tests
             Assert.Equal(Units.Kilowatt, units["force_power"]);
             Assert.False(units.ContainsKey("power_limit"));
         }
+
+        // ── BuildChargingProfilePayload: OCPP 1.6 compliance ────────────────
+        [Fact]
+        public void BuildChargingProfilePayload_AbsoluteProfile_IncludesStartScheduleAndNumberPhases()
+        {
+            var fixedTime = new System.DateTime(2026, 12, 9, 17, 38, 0, System.DateTimeKind.Utc);
+            var payload = OcppManagerService.BuildChargingProfilePayload(
+                connectorId: 0,
+                profileId: 1,
+                stackLevel: 1,
+                purpose: "ChargePointMaxProfile",
+                kind: "Absolute",
+                limitAmps: 16.0,
+                phases: 1,
+                nowUtc: fixedTime);
+
+            string json = System.Text.Json.JsonSerializer.Serialize(payload);
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            var schedule = doc.RootElement.GetProperty("csChargingProfiles").GetProperty("chargingSchedule");
+            Assert.Equal("2026-12-09T17:33:00Z", schedule.GetProperty("startSchedule").GetString());
+
+            var period = schedule.GetProperty("chargingSchedulePeriod")[0];
+            Assert.Equal(16.0, period.GetProperty("limit").GetDouble());
+            Assert.Equal(1, period.GetProperty("numberPhases").GetInt32());
+        }
+
+        [Fact]
+        public void BuildChargingProfilePayload_RelativeTxProfile_OmitsStartScheduleAndIncludesTxId()
+        {
+            var payload = OcppManagerService.BuildChargingProfilePayload(
+                connectorId: 1,
+                profileId: 3,
+                stackLevel: 10,
+                purpose: "TxProfile",
+                kind: "Relative",
+                limitAmps: 11.8,
+                phases: 3,
+                transactionId: 1004);
+
+            string json = System.Text.Json.JsonSerializer.Serialize(payload);
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            var profile = doc.RootElement.GetProperty("csChargingProfiles");
+            Assert.Equal(1004, profile.GetProperty("transactionId").GetInt32());
+
+            var schedule = profile.GetProperty("chargingSchedule");
+            Assert.False(schedule.TryGetProperty("startSchedule", out _));
+
+            var period = schedule.GetProperty("chargingSchedulePeriod")[0];
+            Assert.Equal(11.8, period.GetProperty("limit").GetDouble());
+            Assert.Equal(3, period.GetProperty("numberPhases").GetInt32());
+        }
     }
 }

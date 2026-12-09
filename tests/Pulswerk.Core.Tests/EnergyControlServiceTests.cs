@@ -1331,5 +1331,58 @@ namespace Pulswerk.Core.Tests
             driver.Write(null!, dev, "grid_max_import", 15.0);
             Assert.Equal(15.0, EmsService.Instance.SourcesConfig.GridMaxImportKw);
         }
+
+        // ── ShouldWriteSetpoint: idle heartbeat & failure backoff ────────────
+
+        [Fact]
+        public void ShouldWriteSetpoint_IdleConsumer_SkipsPeriodicHeartbeatWhenUnchanged()
+        {
+            var t0 = new DateTime(2026, 12, 9, 17, 37, 0, DateTimeKind.Utc);
+            var consumer = new EnergyConsumer
+            {
+                Id = "lp2",
+                Name = "Wallbox LP2",
+                IsActivelyDemanding = false,
+                LastWrittenSetpointKw = 4.0,
+                LastWrittenUtc = t0,
+                LastWriteAttemptUtc = t0
+            };
+
+            // 65 seconds later, battery is full (idle) and setpoint is still 4 kW -> no redundant write.
+            Assert.False(EmsService.ShouldWriteSetpoint(consumer, 4.0, t0.AddSeconds(65)));
+
+            // If setpoint actually changes -> writes immediately even while idle.
+            Assert.True(EmsService.ShouldWriteSetpoint(consumer, 0.0, t0.AddSeconds(65)));
+        }
+
+        [Fact]
+        public void ShouldWriteSetpoint_ActiveConsumer_RefreshesAfterHeartbeatAndBacksOffOnFailure()
+        {
+            var t0 = new DateTime(2026, 12, 9, 17, 37, 0, DateTimeKind.Utc);
+            var consumer = new EnergyConsumer
+            {
+                Id = "lp1",
+                Name = "Wallbox LP1",
+                IsActivelyDemanding = true,
+                LastWrittenSetpointKw = 8.11,
+                LastWrittenUtc = t0,
+                LastWriteAttemptUtc = t0
+            };
+
+            // Before 60 s -> skip unchanged write.
+            Assert.False(EmsService.ShouldWriteSetpoint(consumer, 8.11, t0.AddSeconds(30)));
+
+            // At 60 s -> heartbeat refresh fires for actively charging consumer.
+            Assert.True(EmsService.ShouldWriteSetpoint(consumer, 8.11, t0.AddSeconds(60)));
+
+            // Simulate a failed/timed-out write attempt at t0 + 60s (LastWrittenUtc unchanged).
+            consumer.LastWriteAttemptUtc = t0.AddSeconds(60);
+
+            // 10 s later (next dispatch cycle) -> must back off instead of retrying every 10 s.
+            Assert.False(EmsService.ShouldWriteSetpoint(consumer, 8.11, t0.AddSeconds(70)));
+
+            // After 60 s backoff -> allowed to retry.
+            Assert.True(EmsService.ShouldWriteSetpoint(consumer, 8.11, t0.AddSeconds(120)));
+        }
     }
 }
