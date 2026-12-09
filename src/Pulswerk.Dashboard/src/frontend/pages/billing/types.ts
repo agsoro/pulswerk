@@ -39,6 +39,7 @@ export interface MeterReplacement {
 }
 
 export interface InvoiceLineItem {
+    transactionId?: number | null;
     date: string;
     description: string;
     idTag: string;
@@ -46,6 +47,21 @@ export interface InvoiceLineItem {
     unit: string;
     unitPrice: number;
     amount: number;
+    ocppMessageCount?: number;
+    hasSignedReceipt?: boolean;
+}
+
+export interface OcppBillingMessage {
+    id: number;
+    transactionId: number | null;
+    chargepointId: string;
+    connectorId: number;
+    action: string;
+    messageId: string | null;
+    timestamp: string;
+    hasSignature: boolean;
+    signedData: string | null;
+    rawPayload: string;
 }
 
 export interface Invoice {

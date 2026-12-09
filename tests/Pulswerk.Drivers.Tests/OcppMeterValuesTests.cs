@@ -402,5 +402,93 @@ namespace Pulswerk.Drivers.Tests
             Assert.Equal(11.0, Convert.ToDouble(telemetry["force_power"]));
             Assert.Equal(3.0, Convert.ToDouble(telemetry["charging_phases"]));
         }
+
+        [Fact]
+        public async Task StatusNotification_ConnectorZero_DoesNotOverwriteConnectorOneStatus()
+        {
+            _service.SetLiveTelemetryForTest(CpId, "status", "Charging");
+            _service.SetLiveTelemetryForTest(CpId, "power", 11.0);
+
+            string statusJson = """
+            {
+                "connectorId": 0,
+                "errorCode": "NoError",
+                "status": "Available"
+            }
+            """;
+
+            using var doc = JsonDocument.Parse(statusJson);
+            await _service.HandleOcppCallAsync(CpId, "msg-04", "StatusNotification", doc.RootElement);
+
+            var telemetry = _service.GetTelemetry(CpId);
+            Assert.Equal("Charging", telemetry["status"]);
+            Assert.Equal(11.0, Convert.ToDouble(telemetry["power"]));
+        }
+
+        [Fact]
+        public void ExtractSignedData_FindsOcmfSignedMeterValueInStopTransaction()
+        {
+            string stopJson = """
+            {
+                "transactionId": 1042,
+                "meterStop": 15230,
+                "timestamp": "2026-12-09T18:00:00Z",
+                "transactionData": [
+                    {
+                        "timestamp": "2026-12-09T18:00:00Z",
+                        "sampledValue": [
+                            {
+                                "value": "OCMF|{\"FV\":\"1.0\",\"GI\":\"ANKER\",\"RV\":15.23}|{\"SD\":\"AABBCCDD112233\"}",
+                                "context": "Transaction.End",
+                                "format": "SignedData",
+                                "measurand": "Energy.Active.Import.Register",
+                                "unit": "kWh"
+                            }
+                        ]
+                    }
+                ]
+            }
+            """;
+
+            using var doc = JsonDocument.Parse(stopJson);
+            var (signedData, hasSig) = OcppManagerService.ExtractSignedData(doc.RootElement);
+
+            Assert.True(hasSig);
+            Assert.NotNull(signedData);
+            Assert.StartsWith("OCMF|", signedData);
+            Assert.Contains("AABBCCDD112233", signedData);
+        }
+
+        [Fact]
+        public void BillingStore_RecordsAndLinksOcppBillingMessages()
+        {
+            string tempDb = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"pulswerk-billing-test-{Guid.NewGuid():N}.db");
+            try
+            {
+                using var store = new Pulswerk.Billing.BillingStore(tempDb);
+                store.RecordTransaction(1042, "LP1", 1, "RFID-1", 12.345);
+                store.RecordOcppBillingMessage(1042, "LP1", 1, "StartTransaction", "msg-1", "{\"meterStart\":1000}");
+                store.RecordOcppBillingMessage(1042, "LP1", 1, "StopTransaction", "msg-2", "{\"meterStop\":13345}", "OCMF|signed", hasSignature: true);
+
+                var messages = store.GetOcppBillingMessages(1042);
+                Assert.Equal(2, messages.Count);
+                Assert.Equal("StartTransaction", messages[0].Action);
+                Assert.False(messages[0].HasSignature);
+                Assert.Equal("StopTransaction", messages[1].Action);
+                Assert.True(messages[1].HasSignature);
+                Assert.Equal("OCMF|signed", messages[1].SignedData);
+
+                var summaries = store.GetOcppBillingMessageSummaries();
+                Assert.True(summaries.TryGetValue(1042, out var summary));
+                Assert.Equal(2, summary.Count);
+                Assert.True(summary.HasSignature);
+            }
+            finally
+            {
+                try { System.IO.File.Delete(tempDb); } catch { }
+                try { System.IO.File.Delete(tempDb + "-wal"); } catch { }
+                try { System.IO.File.Delete(tempDb + "-shm"); } catch { }
+            }
+        }
     }
 }

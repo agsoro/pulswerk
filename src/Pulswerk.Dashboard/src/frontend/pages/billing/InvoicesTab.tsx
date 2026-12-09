@@ -1,9 +1,10 @@
 import { Fragment } from 'preact';
 import { useMemo, useState } from 'preact/hooks';
 import { t } from '../../i18n';
-import { PageLoader } from '../../components/ui';
+import { apiGet, notify } from '../../lib';
+import { Modal, PageLoader } from '../../components/ui';
 import { formatKwh, formatMoney } from './types';
-import type { CustomerGroup, Invoice, TariffConfig } from './types';
+import type { CustomerGroup, Invoice, InvoiceLineItem, OcppBillingMessage, TariffConfig } from './types';
 
 export interface InvoicesTabProps {
     invoices: Invoice[];
@@ -27,6 +28,55 @@ export function InvoicesTab({
     onPrintInvoice,
 }: InvoicesTabProps) {
     const [expandedInvoiceId, setExpandedInvoiceId] = useState<string | null>(null);
+    const [receiptItem, setReceiptItem] = useState<InvoiceLineItem | null>(null);
+    const [receiptMessages, setReceiptMessages] = useState<OcppBillingMessage[]>([]);
+    const [loadingReceipt, setLoadingReceipt] = useState(false);
+
+    const openOcppReceipt = async (item: InvoiceLineItem) => {
+        if (!item.transactionId) return;
+        setReceiptItem(item);
+        setReceiptMessages([]);
+        setLoadingReceipt(true);
+        try {
+            const msgs = await apiGet<OcppBillingMessage[]>(
+                `/plswk/api/billing/transactions/${item.transactionId}/ocpp-messages`
+            );
+            setReceiptMessages(Array.isArray(msgs) ? msgs : []);
+        } catch (err) {
+            console.error('Failed to load OCPP messages:', err);
+            notify.error('Failed to load OCPP messages.');
+        } finally {
+            setLoadingReceipt(false);
+        }
+    };
+
+    const copyText = async (text: string) => {
+        try {
+            await navigator.clipboard.writeText(text);
+            notify.success('Copied to clipboard.');
+        } catch {
+            notify.error('Copy failed.');
+        }
+    };
+
+    const downloadReceiptJson = () => {
+        if (!receiptItem?.transactionId) return;
+        const blob = new Blob([JSON.stringify(receiptMessages, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `ocpp-tx-${receiptItem.transactionId}.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+    };
+
+    const formatPayload = (raw: string): string => {
+        try {
+            return JSON.stringify(JSON.parse(raw), null, 2);
+        } catch {
+            return raw;
+        }
+    };
 
     const customerGroups = useMemo<CustomerGroup[]>(() => {
         const map = new Map<string, CustomerGroup>();
@@ -363,6 +413,11 @@ export function InvoicesTab({
                                                                                     <th class="px-4 py-2 text-right">
                                                                                         {t('bill_amount')}
                                                                                     </th>
+                                                                                    {inv.source === 'ev' && (
+                                                                                        <th class="px-4 py-2 text-center print:hidden">
+                                                                                            OCPP
+                                                                                        </th>
+                                                                                    )}
                                                                                 </tr>
                                                                             </thead>
                                                                             <tbody>
@@ -390,6 +445,44 @@ export function InvoicesTab({
                                                                                         <td class="px-4 py-1.5 text-right font-mono font-semibold text-slate-100">
                                                                                             {formatMoney(li.amount)}
                                                                                         </td>
+                                                                                        {inv.source === 'ev' && (
+                                                                                            <td class="px-4 py-1.5 text-center print:hidden">
+                                                                                                {li.transactionId ? (
+                                                                                                    <button
+                                                                                                        type="button"
+                                                                                                        onClick={() => void openOcppReceipt(li)}
+                                                                                                        class={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.65rem] font-bold transition-colors ${
+                                                                                                            li.hasSignedReceipt
+                                                                                                                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25'
+                                                                                                                : (li.ocppMessageCount ?? 0) > 0
+                                                                                                                  ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30 hover:bg-sky-500/25'
+                                                                                                                  : 'bg-slate-800 text-slate-500 border border-slate-700 hover:text-slate-300'
+                                                                                                        }`}
+                                                                                                        title={
+                                                                                                            li.hasSignedReceipt
+                                                                                                                ? `TX #${li.transactionId} · Signed receipt (${li.ocppMessageCount ?? 0} messages)`
+                                                                                                                : `TX #${li.transactionId} · ${li.ocppMessageCount ?? 0} OCPP message(s)`
+                                                                                                        }
+                                                                                                    >
+                                                                                                        <i
+                                                                                                            class={`fas ${
+                                                                                                                li.hasSignedReceipt
+                                                                                                                    ? 'fa-shield-alt'
+                                                                                                                    : 'fa-file-code'
+                                                                                                            }`}
+                                                                                                        ></i>
+                                                                                                        <span>
+                                                                                                            #{li.transactionId}
+                                                                                                            {(li.ocppMessageCount ?? 0) > 0
+                                                                                                                ? ` (${li.ocppMessageCount})`
+                                                                                                                : ''}
+                                                                                                        </span>
+                                                                                                    </button>
+                                                                                                ) : (
+                                                                                                    <span class="text-slate-600">—</span>
+                                                                                                )}
+                                                                                            </td>
+                                                                                        )}
                                                                                     </tr>
                                                                                 ))}
                                                                             </tbody>
@@ -409,6 +502,109 @@ export function InvoicesTab({
                     ))}
                 </>
             )}
+
+            <Modal
+                open={receiptItem !== null}
+                onClose={() => setReceiptItem(null)}
+                title={receiptItem ? `OCPP Receipt · TX #${receiptItem.transactionId}` : 'OCPP Receipt'}
+                subtitle={receiptItem ? `${receiptItem.description} · ${receiptItem.date}` : undefined}
+            >
+                <div class="space-y-3 text-xs">
+                    {loadingReceipt ? (
+                        <div class="py-8 text-center text-slate-400">
+                            <i class="fas fa-spinner fa-spin mr-2"></i>
+                            {t('loading')}
+                        </div>
+                    ) : receiptMessages.length === 0 ? (
+                        <div class="py-6 text-center text-slate-500 italic">
+                            No OCPP messages archived for this transaction.
+                        </div>
+                    ) : (
+                        <>
+                            <div class="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
+                                <span class="text-slate-400">
+                                    {receiptMessages.length} archived OCPP message(s)
+                                </span>
+                                <button
+                                    type="button"
+                                    onClick={downloadReceiptJson}
+                                    class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 font-bold border border-slate-700 transition-colors"
+                                >
+                                    <i class="fas fa-download"></i>
+                                    <span>JSON</span>
+                                </button>
+                            </div>
+
+                            <div class="space-y-3 max-h-[60vh] overflow-y-auto pr-1">
+                                {receiptMessages.map(msg => (
+                                    <div
+                                        key={msg.id}
+                                        class="rounded-xl border border-slate-800 bg-slate-900/80 overflow-hidden"
+                                    >
+                                        <div class="px-3 py-2 bg-slate-800/70 flex items-center justify-between gap-2">
+                                            <div class="flex items-center gap-2 min-w-0">
+                                                <span class="font-bold text-sky-300 font-mono">{msg.action}</span>
+                                                {msg.hasSignature && (
+                                                    <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[0.62rem] font-bold">
+                                                        <i class="fas fa-shield-alt"></i>
+                                                        Signed
+                                                    </span>
+                                                )}
+                                                <span class="text-[0.65rem] text-slate-400 font-mono truncate">
+                                                    {msg.chargepointId} #{msg.connectorId}
+                                                </span>
+                                            </div>
+                                            <span class="text-[0.65rem] text-slate-400 font-mono shrink-0">
+                                                {msg.timestamp}
+                                            </span>
+                                        </div>
+
+                                        {msg.signedData && (
+                                            <div class="p-3 border-b border-slate-800 bg-emerald-950/20 space-y-1.5">
+                                                <div class="flex items-center justify-between">
+                                                    <span class="text-[0.65rem] font-bold uppercase tracking-wider text-emerald-400">
+                                                        Digital Signature / SignedData
+                                                    </span>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => void copyText(msg.signedData!)}
+                                                        class="text-[0.65rem] font-bold text-emerald-300 hover:text-emerald-200 flex items-center gap-1"
+                                                    >
+                                                        <i class="fas fa-copy"></i>
+                                                        Copy
+                                                    </button>
+                                                </div>
+                                                <pre class="text-[0.68rem] font-mono text-emerald-200/90 bg-slate-950/70 p-2 rounded-lg overflow-x-auto whitespace-pre-wrap break-all">
+                                                    {msg.signedData}
+                                                </pre>
+                                            </div>
+                                        )}
+
+                                        <div class="p-3 space-y-1.5">
+                                            <div class="flex items-center justify-between">
+                                                <span class="text-[0.65rem] font-bold uppercase tracking-wider text-slate-500">
+                                                    Raw OCPP Payload
+                                                </span>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => void copyText(msg.rawPayload)}
+                                                    class="text-[0.65rem] font-bold text-slate-400 hover:text-sky-300 flex items-center gap-1"
+                                                >
+                                                    <i class="fas fa-copy"></i>
+                                                    Copy
+                                                </button>
+                                            </div>
+                                            <pre class="text-[0.68rem] font-mono text-slate-300 bg-slate-950/70 p-2 rounded-lg overflow-x-auto max-h-48">
+                                                {formatPayload(msg.rawPayload)}
+                                            </pre>
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        </>
+                    )}
+                </div>
+            </Modal>
         </div>
     );
 }

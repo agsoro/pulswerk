@@ -12,6 +12,8 @@ import {
     StatusBadge,
 } from '../components/ui';
 
+type WallboxMode = 'Auto' | 'FullPower' | 'Off';
+
 interface Wallbox {
     id: string;
     name: string;
@@ -24,6 +26,8 @@ interface Wallbox {
     voltage: number;
     phases?: number;
     activeUser: string;
+    emsConsumerId?: string | null;
+    emsMode?: WallboxMode | null;
 }
 
 interface WallboxGroup {
@@ -99,6 +103,21 @@ export function WallboxesPage() {
             cancelled = true;
         };
     }, []);
+
+    const handleModeChange = async (chargepointId: string, mode: WallboxMode) => {
+        setSubmitting(`${chargepointId}-mode`);
+        try {
+            await apiPost(`/plswk/api/wallboxes/${encodeURIComponent(chargepointId)}/mode`, { mode });
+            notify.success(t('ems_mode_updated'));
+            void refresh();
+        } catch (err) {
+            const message =
+                err instanceof Error ? err.message : 'Failed to update charging mode.';
+            notify.error(message);
+        } finally {
+            setSubmitting(null);
+        }
+    };
 
     const handleCommand = async (
         chargepointId: string,
@@ -452,6 +471,36 @@ export function WallboxesPage() {
                                                                 </td>
                                                                 <td class="text-right whitespace-nowrap">
                                                                     <div class="inline-flex items-center gap-1.5">
+                                                                        {wb.emsConsumerId && (
+                                                                            <div class="inline-flex items-center gap-0.5 bg-slate-900/80 border border-slate-700/70 rounded-lg p-0.5 mr-1">
+                                                                                {(
+                                                                                    [
+                                                                                        { key: 'Auto' as const, label: t('ems_mode_auto'), icon: 'fa-sun', active: 'bg-emerald-500/20 text-emerald-300' },
+                                                                                        { key: 'FullPower' as const, label: t('ems_mode_full'), icon: 'fa-bolt', active: 'bg-cyan-500/20 text-cyan-300' },
+                                                                                        { key: 'Off' as const, label: t('ems_mode_off'), icon: 'fa-power-off', active: 'bg-rose-500/20 text-rose-300' },
+                                                                                    ]
+                                                                                ).map(opt => {
+                                                                                    const selected = (wb.emsMode ?? 'Auto') === opt.key;
+                                                                                    return (
+                                                                                        <button
+                                                                                            key={opt.key}
+                                                                                            type="button"
+                                                                                            disabled={isBusy || selected}
+                                                                                            onClick={() => void handleModeChange(wb.id, opt.key)}
+                                                                                            title={opt.label}
+                                                                                            class={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold transition-colors ${
+                                                                                                selected
+                                                                                                    ? opt.active
+                                                                                                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+                                                                                            } disabled:cursor-default`}
+                                                                                        >
+                                                                                            <i class={`fas ${opt.icon} text-[9px]`}></i>
+                                                                                            <span class="hidden xl:inline">{opt.label}</span>
+                                                                                        </button>
+                                                                                    );
+                                                                                })}
+                                                                            </div>
+                                                                        )}
                                                                         <Button
                                                                             variant="secondary"
                                                                             size="sm"
@@ -602,6 +651,37 @@ export function WallboxesPage() {
                                                                         class="bg-gradient-to-r from-amber-500 to-yellow-400 h-full rounded-full transition-all duration-500"
                                                                         style={{ width: `${chargePct}%` }}
                                                                     ></div>
+                                                                </div>
+                                                            )}
+
+                                                            {/* EMS Mode Switch: Auto / Full Power / Off */}
+                                                            {wb.emsConsumerId && (
+                                                                <div class="flex items-center gap-1 pt-1.5 border-t border-slate-700/40">
+                                                                    {(
+                                                                        [
+                                                                            { key: 'Auto' as const, label: t('ems_mode_auto'), icon: 'fa-sun', active: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' },
+                                                                            { key: 'FullPower' as const, label: t('ems_mode_full'), icon: 'fa-bolt', active: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40' },
+                                                                            { key: 'Off' as const, label: t('ems_mode_off'), icon: 'fa-power-off', active: 'bg-rose-500/20 text-rose-300 border-rose-500/40' },
+                                                                        ]
+                                                                    ).map(opt => {
+                                                                        const selected = (wb.emsMode ?? 'Auto') === opt.key;
+                                                                        return (
+                                                                            <button
+                                                                                key={opt.key}
+                                                                                type="button"
+                                                                                disabled={isBusy || selected}
+                                                                                onClick={() => void handleModeChange(wb.id, opt.key)}
+                                                                                class={`flex-1 inline-flex items-center justify-center gap-1 px-1.5 py-1 rounded-lg text-[11px] font-bold border transition-all ${
+                                                                                    selected
+                                                                                        ? opt.active
+                                                                                        : 'border-slate-700/60 bg-slate-900/50 text-slate-400 hover:text-slate-200 hover:bg-slate-700/60'
+                                                                                } disabled:cursor-default`}
+                                                                            >
+                                                                                <i class={`fas ${opt.icon} text-[10px]`}></i>
+                                                                                <span class="truncate">{opt.label}</span>
+                                                                            </button>
+                                                                        );
+                                                                    })}
                                                                 </div>
                                                             )}
                                                         </div>

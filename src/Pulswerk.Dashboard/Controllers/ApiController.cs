@@ -1201,6 +1201,7 @@ namespace Pulswerk.Dashboard.Controllers
         [HttpGet("wallboxes")]
         public IActionResult GetWallboxes()
         {
+            var emsConsumers = EmsService.Instance.Consumers;
             var wallboxes = _data.Config.Devices
                 .Where(d => d.DeviceType.Equals("ocpp", StringComparison.OrdinalIgnoreCase))
                 .Select(d => {
@@ -1213,6 +1214,7 @@ namespace Pulswerk.Dashboard.Controllers
                         else if (phVal is long lVal && lVal > 0) phases = (int)lVal;
                         else if (int.TryParse(phVal?.ToString(), out var parsed) && parsed > 0) phases = parsed;
                     }
+                    var consumer = FindEmsConsumerForWallbox(emsConsumers, d.Id);
                     return new {
                         id = d.Id,
                         name = d.Name,
@@ -1224,11 +1226,52 @@ namespace Pulswerk.Dashboard.Controllers
                         current = telemetry.GetValueOrDefault("current", 0.0),
                         voltage = telemetry.GetValueOrDefault("voltage", 0.0),
                         phases = phases,
-                        activeUser = telemetry.GetValueOrDefault("active_user", "None")
+                        activeUser = telemetry.GetValueOrDefault("active_user", "None"),
+                        emsConsumerId = consumer?.Id,
+                        emsMode = consumer?.Mode.ToString()
                     };
                 }).ToList();
 
             return Ok(wallboxes);
+        }
+
+        private static EnergyConsumer? FindEmsConsumerForWallbox(IEnumerable<EnergyConsumer> consumers, string chargePointId)
+        {
+            string prefix = chargePointId + "_";
+            return consumers.FirstOrDefault(c =>
+                c.HasOptionalTier &&
+                ((!string.IsNullOrWhiteSpace(c.ForcePowerKey) && c.ForcePowerKey.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) ||
+                 (!string.IsNullOrWhiteSpace(c.ActualPowerKey) && c.ActualPowerKey.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) ||
+                 c.Id.Equals(chargePointId, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        [HttpPost("wallboxes/{chargePointId}/mode")]
+        public async Task<IActionResult> SetWallboxMode(string chargePointId, [FromBody] ConsumerModeDto req)
+        {
+            var serverCfg = _data.Config.Server;
+            if (!DashboardAuth.CanWriteValue(HttpContext, serverCfg))
+                return StatusCode(403);
+
+            if (req == null || !Enum.TryParse<ConsumerControlMode>(req.Mode, ignoreCase: true, out var mode))
+                return BadRequest("Invalid mode. Expected 'Auto', 'FullPower', or 'Off'.");
+
+            var consumer = FindEmsConsumerForWallbox(EmsService.Instance.Consumers, chargePointId);
+            if (consumer == null)
+                return NotFound($"No EMS consumer linked to wallbox '{chargePointId}'.");
+
+            var updated = await EmsService.Instance.SetConsumerModeAsync(consumer.Id, mode);
+            if (updated == null)
+                return NotFound($"Consumer '{consumer.Id}' not found.");
+
+            return Ok(new
+            {
+                success = true,
+                chargePointId,
+                emsConsumerId = updated.Id,
+                emsMode = updated.Mode.ToString(),
+                allocatedPowerKw = updated.AllocatedPowerKw,
+                status = updated.Status
+            });
         }
 
         public class WallboxCommandDto
@@ -1344,10 +1387,12 @@ namespace Pulswerk.Dashboard.Controllers
             var list = _billing.GetTransactions();
             var rfidMap = _billing.GetRfidMappings().ToDictionary(r => r.IdTag);
             var customers = _billing.GetCustomers().ToDictionary(c => c.Id, c => c.Name);
+            var msgSummaries = _billing.GetOcppBillingMessageSummaries();
 
             var result = list.Select(t => {
                 rfidMap.TryGetValue(t.IdTag, out var mapping);
                 string? customerId = mapping?.CustomerId;
+                msgSummaries.TryGetValue(t.Id, out var summary);
                 return new {
                     id = t.Id,
                     chargepointId = t.ChargepointId,
@@ -1357,11 +1402,34 @@ namespace Pulswerk.Dashboard.Controllers
                     customerId,
                     customerName = customerId != null && customers.TryGetValue(customerId, out var cn) ? cn : null,
                     kwh = t.Kwh,
-                    timestamp = DateTimeOffset.FromUnixTimeMilliseconds(t.Timestamp).ToString("yyyy-MM-dd HH:mm:ss")
+                    timestamp = DateTimeOffset.FromUnixTimeMilliseconds(t.Timestamp).ToString("yyyy-MM-dd HH:mm:ss"),
+                    ocppMessageCount = summary.Count,
+                    hasSignedReceipt = summary.HasSignature
                 };
             }).ToList();
 
             return Ok(result);
+        }
+
+        [HttpGet("billing/transactions/{transactionId:int}/ocpp-messages")]
+        public IActionResult GetTransactionOcppMessages(int transactionId)
+        {
+            var messages = _billing.GetOcppBillingMessages(transactionId)
+                .Select(m => new {
+                    id = m.Id,
+                    transactionId = m.TransactionId,
+                    chargepointId = m.ChargepointId,
+                    connectorId = m.ConnectorId,
+                    action = m.Action,
+                    messageId = m.MessageId,
+                    timestamp = DateTimeOffset.FromUnixTimeMilliseconds(m.Timestamp).ToString("yyyy-MM-dd HH:mm:ss"),
+                    hasSignature = m.HasSignature,
+                    signedData = m.SignedData,
+                    rawPayload = m.RawPayload
+                })
+                .ToList();
+
+            return Ok(messages);
         }
 
         /// <summary>
@@ -1372,6 +1440,7 @@ namespace Pulswerk.Dashboard.Controllers
         public async Task<IActionResult> GenerateMonthlyInvoice([FromQuery] int year, [FromQuery] int month)
         {
             var transactions = _billing.GetTransactions();
+            var msgSummaries = _billing.GetOcppBillingMessageSummaries();
             var rfidMap = _billing.GetRfidMappings().ToDictionary(r => r.IdTag);
             var tenants = _billing.GetTenants();
             var customers = _billing.GetCustomers().ToDictionary(c => c.Id);
@@ -1400,14 +1469,20 @@ namespace Pulswerk.Dashboard.Controllers
                 var customer = ResolveCustomer(g.Key);
                 var lineItems = g
                     .OrderBy(t => t.Timestamp)
-                    .Select(t => new {
-                        date = DateTimeOffset.FromUnixTimeMilliseconds(t.Timestamp).ToString("yyyy-MM-dd HH:mm"),
-                        description = $"{(rfidMap.TryGetValue(t.IdTag, out var m) ? m.UserName : "Guest")} · {t.ChargepointId} / #{t.ConnectorId}",
-                        idTag = t.IdTag,
-                        quantity = Math.Round(t.Kwh, 3),
-                        unit = "kWh",
-                        unitPrice = ratePerKwh,
-                        amount = Math.Round(t.Kwh * ratePerKwh, 2)
+                    .Select(t => {
+                        msgSummaries.TryGetValue(t.Id, out var summary);
+                        return new {
+                            transactionId = (int?)t.Id,
+                            date = DateTimeOffset.FromUnixTimeMilliseconds(t.Timestamp).ToString("yyyy-MM-dd HH:mm"),
+                            description = $"{(rfidMap.TryGetValue(t.IdTag, out var m) ? m.UserName : "Guest")} · {t.ChargepointId} / #{t.ConnectorId}",
+                            idTag = t.IdTag,
+                            quantity = Math.Round(t.Kwh, 3),
+                            unit = "kWh",
+                            unitPrice = ratePerKwh,
+                            amount = Math.Round(t.Kwh * ratePerKwh, 2),
+                            ocppMessageCount = summary.Count,
+                            hasSignedReceipt = summary.HasSignature
+                        };
                     }).ToList();
 
                 double totalKwh = g.Sum(t => t.Kwh);

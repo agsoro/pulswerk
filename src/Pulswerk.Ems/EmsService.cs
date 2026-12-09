@@ -417,7 +417,7 @@ namespace Pulswerk.Ems
                 if (consumer.Mode == ConsumerControlMode.Off)
                 {
                     consumer.AllocatedOptionalKw = 0.0;
-                    consumer.AllocatedPowerKw = Math.Round(consumer.BasePowerKw, 2);
+                    consumer.AllocatedPowerKw = 0.0;
                     consumer.UnusedPowerKw = 0.0;
                     consumer.Status = "Off (Manual)";
                     continue;

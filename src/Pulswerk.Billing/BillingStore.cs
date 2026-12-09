@@ -80,6 +80,23 @@ namespace Pulswerk.Billing
                 );
                 CREATE INDEX IF NOT EXISTS idx_replacements_tenant
                     ON meter_replacements(tenant_id, replaced_at);
+
+                CREATE TABLE IF NOT EXISTS ocpp_billing_messages (
+                    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                    transaction_id INTEGER,
+                    chargepoint_id TEXT    NOT NULL,
+                    connector_id   INTEGER NOT NULL DEFAULT 1,
+                    action         TEXT    NOT NULL,
+                    message_id     TEXT,
+                    raw_payload    TEXT    NOT NULL,
+                    signed_data    TEXT,
+                    has_signature  INTEGER NOT NULL DEFAULT 0,
+                    timestamp      INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_ocpp_billing_tx
+                    ON ocpp_billing_messages(transaction_id, timestamp);
+                CREATE INDEX IF NOT EXISTS idx_ocpp_billing_cp
+                    ON ocpp_billing_messages(chargepoint_id, timestamp);
                 """;
             cmd.ExecuteNonQuery();
 
@@ -444,6 +461,95 @@ namespace Pulswerk.Billing
         }
 
 
+        // ── OCPP Billing Messages (Receipts / Signed Meter Data) ─────────────
+
+        public void RecordOcppBillingMessage(
+            int? transactionId,
+            string chargepointId,
+            int connectorId,
+            string action,
+            string? messageId,
+            string rawPayload,
+            string? signedData = null,
+            bool hasSignature = false)
+        {
+            lock (_lock)
+            {
+                using var cmd = _db.CreateCommand();
+                cmd.CommandText = """
+                    INSERT INTO ocpp_billing_messages
+                        (transaction_id, chargepoint_id, connector_id, action, message_id, raw_payload, signed_data, has_signature, timestamp)
+                    VALUES
+                        (@tx, @cp, @conn, @action, @mid, @payload, @signed, @hasSig, @ts)
+                    """;
+                cmd.Parameters.AddWithValue("@tx", transactionId.HasValue ? (object)transactionId.Value : DBNull.Value);
+                cmd.Parameters.AddWithValue("@cp", chargepointId);
+                cmd.Parameters.AddWithValue("@conn", connectorId);
+                cmd.Parameters.AddWithValue("@action", action);
+                cmd.Parameters.AddWithValue("@mid", (object?)messageId ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("@payload", rawPayload);
+                cmd.Parameters.AddWithValue("@signed", (object?)signedData ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("@hasSig", hasSignature ? 1 : 0);
+                cmd.Parameters.AddWithValue("@ts", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                cmd.ExecuteNonQuery();
+            }
+        }
+
+        public List<OcppBillingMessage> GetOcppBillingMessages(int transactionId)
+        {
+            lock (_lock)
+            {
+                var list = new List<OcppBillingMessage>();
+                using var cmd = _db.CreateCommand();
+                cmd.CommandText = """
+                    SELECT id, transaction_id, chargepoint_id, connector_id, action, message_id,
+                           raw_payload, signed_data, has_signature, timestamp
+                    FROM ocpp_billing_messages
+                    WHERE transaction_id = @tx
+                    ORDER BY timestamp ASC, id ASC
+                    """;
+                cmd.Parameters.AddWithValue("@tx", transactionId);
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    list.Add(new OcppBillingMessage(
+                        Id: reader.GetInt32(0),
+                        TransactionId: reader.IsDBNull(1) ? null : reader.GetInt32(1),
+                        ChargepointId: reader.GetString(2),
+                        ConnectorId: reader.GetInt32(3),
+                        Action: reader.GetString(4),
+                        MessageId: reader.IsDBNull(5) ? null : reader.GetString(5),
+                        RawPayload: reader.GetString(6),
+                        SignedData: reader.IsDBNull(7) ? null : reader.GetString(7),
+                        HasSignature: reader.GetInt32(8) != 0,
+                        Timestamp: reader.GetInt64(9)
+                    ));
+                }
+                return list;
+            }
+        }
+
+        public Dictionary<int, (int Count, bool HasSignature)> GetOcppBillingMessageSummaries()
+        {
+            lock (_lock)
+            {
+                var map = new Dictionary<int, (int Count, bool HasSignature)>();
+                using var cmd = _db.CreateCommand();
+                cmd.CommandText = """
+                    SELECT transaction_id, COUNT(*), MAX(has_signature)
+                    FROM ocpp_billing_messages
+                    WHERE transaction_id IS NOT NULL
+                    GROUP BY transaction_id
+                    """;
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    map[reader.GetInt32(0)] = (reader.GetInt32(1), reader.GetInt32(2) != 0);
+                }
+                return map;
+            }
+        }
+
         // ── Meter Replacements ────────────────────────────────────────────────
 
         public void AddMeterReplacement(string tenantId, long replacedAt, double? oldFinalKwh, double? newStartKwh, string? note)
@@ -554,6 +660,17 @@ namespace Pulswerk.Billing
     }
 
     public record ChargingTransaction(int Id, string ChargepointId, int ConnectorId, string IdTag, double Kwh, long Timestamp);
+    public record OcppBillingMessage(
+        int Id,
+        int? TransactionId,
+        string ChargepointId,
+        int ConnectorId,
+        string Action,
+        string? MessageId,
+        string RawPayload,
+        string? SignedData,
+        bool HasSignature,
+        long Timestamp);
     public record TenantRecord(string Id, string Name, string MeterKey, string? CustomerId = null);
     public record RfidMapping(string IdTag, string UserName, string? CustomerId = null);
     public record CustomerRecord(string Id, string Name, string? Address, string? Email, string? Note);

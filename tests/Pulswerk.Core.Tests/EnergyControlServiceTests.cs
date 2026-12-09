@@ -386,7 +386,7 @@ namespace Pulswerk.Core.Tests
                 Name = "Wallbox LP2",
                 Mode = ConsumerControlMode.Off,
                 HasOptionalTier = true,
-                BasePowerKw = 0.0,
+                BasePowerKw = 4.0,
                 MaxOptionalKw = 11.0,
                 MinOptionalKw = 1.38,
                 MaxPowerKw = 11.0,

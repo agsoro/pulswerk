@@ -262,6 +262,7 @@ namespace Pulswerk.Drivers.Ocpp
         {
             try
             {
+                Log.Debug($"[OCPP] [{chargePointId}] <<< {rawMessage}");
                 using var doc = JsonDocument.Parse(rawMessage);
                 var root = doc.RootElement;
                 if (root.ValueKind != JsonValueKind.Array || root.GetArrayLength() < 3)
@@ -394,20 +395,60 @@ namespace Pulswerk.Drivers.Ocpp
                     break;
 
                 case "StatusNotification":
+                    int statusConnectorId = 1;
+                    if (payload.TryGetProperty("connectorId", out var scProp) || payload.TryGetProperty("ConnectorId", out scProp))
+                    {
+                        if (scProp.ValueKind == JsonValueKind.Number) statusConnectorId = scProp.GetInt32();
+                        else if (int.TryParse(scProp.GetString(), out int scid)) statusConnectorId = scid;
+                    }
+
                     string status = "Available";
                     if (payload.TryGetProperty("status", out var stProp) || payload.TryGetProperty("Status", out stProp))
                     {
                         status = stProp.GetString() ?? "Available";
                     }
-                    UpdateTelemetryValue(chargePointId, "status", status);
-                    if (status.Equals("Available", StringComparison.OrdinalIgnoreCase) ||
-                        status.Equals("Faulted", StringComparison.OrdinalIgnoreCase) ||
-                        status.Equals("Unavailable", StringComparison.OrdinalIgnoreCase) ||
-                        status.Equals("SuspendedEV", StringComparison.OrdinalIgnoreCase) ||
-                        status.Equals("SuspendedEVSE", StringComparison.OrdinalIgnoreCase))
+
+                    string errorCode = "";
+                    if (payload.TryGetProperty("errorCode", out var errProp) || payload.TryGetProperty("ErrorCode", out errProp))
                     {
-                        UpdateTelemetryValue(chargePointId, "power", 0.0);
-                        UpdateTelemetryValue(chargePointId, "current", 0.0);
+                        errorCode = errProp.GetString() ?? "";
+                    }
+
+                    Log.Info($"[OCPP] [{chargePointId}] StatusNotification: connector={statusConnectorId}, status='{status}'" +
+                             (string.IsNullOrEmpty(errorCode) || errorCode.Equals("NoError", StringComparison.OrdinalIgnoreCase)
+                                 ? ""
+                                 : $", errorCode='{errorCode}'"));
+
+                    // Connector 0 reports the overall charge point availability, which stays
+                    // "Available" even while connector 1 is Preparing/Charging/SuspendedEVSE.
+                    // Never let connector 0 overwrite an active connector status.
+                    if (statusConnectorId != 0)
+                    {
+                        UpdateTelemetryValue(chargePointId, "status", status);
+                        if (status.Equals("Available", StringComparison.OrdinalIgnoreCase) ||
+                            status.Equals("Faulted", StringComparison.OrdinalIgnoreCase) ||
+                            status.Equals("Unavailable", StringComparison.OrdinalIgnoreCase) ||
+                            status.Equals("SuspendedEV", StringComparison.OrdinalIgnoreCase) ||
+                            status.Equals("SuspendedEVSE", StringComparison.OrdinalIgnoreCase))
+                        {
+                            UpdateTelemetryValue(chargePointId, "power", 0.0);
+                            UpdateTelemetryValue(chargePointId, "current", 0.0);
+                        }
+
+                        // If the charger reports an active/suspended session after a server restart
+                        // and we don't yet know its transactionId, request MeterValues to recover it.
+                        if ((status.Equals("Charging", StringComparison.OrdinalIgnoreCase) ||
+                             status.Equals("SuspendedEVSE", StringComparison.OrdinalIgnoreCase) ||
+                             status.Equals("SuspendedEV", StringComparison.OrdinalIgnoreCase)) &&
+                            !_chargePointTransactionIds.ContainsKey(chargePointId))
+                        {
+                            int recoveryConnector = statusConnectorId;
+                            _ = Task.Run(async () =>
+                            {
+                                await Task.Delay(500);
+                                await TriggerMessageAsync(chargePointId, "MeterValues", recoveryConnector);
+                            });
+                        }
                     }
                     responsePayload = new { };
                     break;
@@ -454,6 +495,7 @@ namespace Pulswerk.Drivers.Ocpp
                     _chargePointConnectorIds[chargePointId] = connectorId;
 
                     Log.Info($"[OCPP] [{chargePointId}] StartTransaction {transId} on connector {connectorId} by '{startIdTag}' (meterStart: {startMeter} Wh)");
+                    SaveBillingOcppMessage(transId, chargePointId, connectorId, "StartTransaction", messageId, payload);
                     UpdateTelemetryValue(chargePointId, "status", "Charging");
                     UpdateTelemetryValue(chargePointId, "active_user", startIdTag);
                     UpdateTelemetryValue(chargePointId, "energy_import", Math.Round(startMeter / 1000.0, 3));
@@ -492,7 +534,31 @@ namespace Pulswerk.Drivers.Ocpp
                         else if (int.TryParse(tidProp.GetString(), out int tid)) stopTransId = tid;
                     }
 
-                    if (payload.TryGetProperty("transactionData", out var txData) || payload.TryGetProperty("TransactionData", out txData))
+                    string stopReason = "";
+                    if (payload.TryGetProperty("reason", out var reasonProp) || payload.TryGetProperty("Reason", out reasonProp))
+                    {
+                        stopReason = reasonProp.GetString() ?? "";
+                    }
+
+                    int stopConnectorId = _chargePointConnectorIds.TryGetValue(chargePointId, out var knownConnId) ? knownConnId : 1;
+                    bool hasTxData = payload.TryGetProperty("transactionData", out var txData) || payload.TryGetProperty("TransactionData", out txData);
+                    var (stopSignedData, stopHasSig) = ExtractSignedData(payload);
+
+                    Log.Info($"[OCPP] [{chargePointId}] StopTransaction {stopTransId}: meterStop={stopMeter} Wh" +
+                             (string.IsNullOrEmpty(stopReason) ? "" : $", reason='{stopReason}'") +
+                             $", transactionData={hasTxData}, signedData={stopHasSig}");
+
+                    SaveBillingOcppMessage(
+                        stopTransId > 0 ? stopTransId : null,
+                        chargePointId,
+                        stopConnectorId,
+                        "StopTransaction",
+                        messageId,
+                        payload,
+                        stopSignedData,
+                        stopHasSig);
+
+                    if (hasTxData)
                     {
                         // Respond first, then process: the transaction data path may send
                         // Smart Charging calls and wait for their CALLRESULT.
@@ -518,6 +584,10 @@ namespace Pulswerk.Drivers.Ocpp
                         }
                         Log.Info($"[OCPP] [{chargePointId}] Transaction {stopTransId} completed. Consumed: {consumedKwh} kWh by {info.IdTag}");
                     }
+                    else if (stopTransId > 0)
+                    {
+                        Log.Warning($"[OCPP] [{chargePointId}] StopTransaction {stopTransId} had no matching active StartTransaction in memory (meterStop={stopMeter} Wh); raw message saved for billing audit.");
+                    }
                     _chargePointTransactionIds.TryRemove(chargePointId, out _);
                     _chargePointConnectorIds.TryRemove(chargePointId, out _);
 
@@ -541,7 +611,7 @@ namespace Pulswerk.Drivers.Ocpp
                     break;
 
                 case "MeterValues":
-                    await ProcessMeterValuesAsync(chargePointId, payload);
+                    await ProcessMeterValuesAsync(chargePointId, payload, messageId);
                     responsePayload = new { };
                     break;
 
@@ -555,12 +625,18 @@ namespace Pulswerk.Drivers.Ocpp
                     break;
 
                 case "DataTransfer":
-                    // Vendor-specific payloads are not interpreted, but the charge point
-                    // expects a DataTransfer.conf with a status.
+                    // Vendor-specific payloads (some chargers send Eichrecht/OCMF signed receipts via DataTransfer).
                     string dataVendorId = payload.TryGetProperty("vendorId", out var vendorProp) ? vendorProp.GetString() ?? "" : "";
                     string dataMessageId = payload.TryGetProperty("messageId", out var msgIdProp) ? msgIdProp.GetString() ?? "" : "";
+                    var (dtSignedData, dtHasSig) = ExtractSignedData(payload);
+                    int? dtTxId = _chargePointTransactionIds.TryGetValue(chargePointId, out var activeDtTx) && activeDtTx > 0
+                        ? activeDtTx
+                        : null;
+                    int dtConnector = _chargePointConnectorIds.TryGetValue(chargePointId, out var activeDtConn) ? activeDtConn : 1;
+                    SaveBillingOcppMessage(dtTxId, chargePointId, dtConnector, "DataTransfer", messageId, payload, dtSignedData, dtHasSig);
                     Log.Info($"[OCPP] [{chargePointId}] DataTransfer from vendor '{dataVendorId}'" +
-                             (string.IsNullOrEmpty(dataMessageId) ? "" : $" (messageId='{dataMessageId}')") + " acknowledged.");
+                             (string.IsNullOrEmpty(dataMessageId) ? "" : $" (messageId='{dataMessageId}')") +
+                             (dtHasSig ? " [SignedData captured]" : "") + " acknowledged.");
                     responsePayload = new { status = "Accepted" };
                     break;
 
@@ -581,7 +657,7 @@ namespace Pulswerk.Drivers.Ocpp
         public void ProcessMeterValues(string chargePointId, JsonElement payload)
             => ProcessMeterValuesAsync(chargePointId, payload).GetAwaiter().GetResult();
 
-        public async Task ProcessMeterValuesAsync(string chargePointId, JsonElement payload)
+        public async Task ProcessMeterValuesAsync(string chargePointId, JsonElement payload, string? messageId = null)
         {
             try
             {
@@ -633,6 +709,17 @@ namespace Pulswerk.Drivers.Ocpp
                         await SetChargingLimitAsync(
                             chargePointId, meterConnectorId, amps, phases, forcePowerKw);
                     }
+                }
+
+                // Persist MeterValues containing SignedData / OCMF digital signatures for billing audit.
+                var (mvSignedData, mvHasSig) = ExtractSignedData(payload);
+                if (mvHasSig)
+                {
+                    int? signedTxId = (meterTransactionId is int mt && mt > 0)
+                        ? mt
+                        : (_chargePointTransactionIds.TryGetValue(chargePointId, out var activeMvTx) && activeMvTx > 0 ? activeMvTx : null);
+                    Log.Info($"[OCPP] [{chargePointId}] Captured SignedData in MeterValues (connector={meterConnectorId}, txId={signedTxId?.ToString() ?? "none"}).");
+                    SaveBillingOcppMessage(signedTxId, chargePointId, meterConnectorId, "MeterValues", messageId, payload, mvSignedData, true);
                 }
 
                 // 1. Locate the array of meter values
@@ -870,6 +957,12 @@ namespace Pulswerk.Drivers.Ocpp
                     }
                 }
 
+                Log.Debug($"[OCPP] [{chargePointId}] MeterValues parsed: connector={meterConnectorId}, txId={meterTransactionId?.ToString() ?? "none"}, " +
+                          $"power={(resolvedPowerKw.HasValue ? $"{resolvedPowerKw.Value:F3} kW" : "n/a")}, " +
+                          $"energy={(explicitTotalEnergyKwh.HasValue ? $"{explicitTotalEnergyKwh.Value:F3} kWh" : "n/a")}, " +
+                          $"maxI={(maxCurrent.HasValue ? $"{maxCurrent.Value:F2} A" : "n/a")}, " +
+                          $"maxV={(maxVoltage.HasValue ? $"{maxVoltage.Value:F1} V" : "n/a")}, activePhases={activePhases.Count}");
+
                 PublishServerTelemetry();
             }
             catch (Exception ex)
@@ -892,6 +985,7 @@ namespace Pulswerk.Drivers.Ocpp
                 if (socket.State != WebSocketState.Open)
                     return false;
 
+                Log.Debug($"[OCPP] [{chargePointId}] >>> {message}");
                 var bytes = Encoding.UTF8.GetBytes(message);
                 using var sendCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
                 await socket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, sendCts.Token);
@@ -1017,13 +1111,6 @@ namespace Pulswerk.Drivers.Ocpp
                 UpdateTelemetryValue(chargePointId, "force_power", forcePowerKw);
                 UpdateTelemetryValue(chargePointId, TelemetryKeys.ForcePowerKw, forcePowerKw);
 
-                if (maxCurrentAmps < DefaultMaxCurrentAmps)
-                {
-                    // Drop a lingering TxProfile (stackLevel 10) from a previous transaction so the
-                    // new, lower limit is not overridden by a stale profile.
-                    await ClearChargingProfileAsync(chargePointId, 0, "TxProfile", 10);
-                }
-
                 int? activeTxId = null;
                 if (_chargePointTransactionIds.TryGetValue(chargePointId, out var mappedTransactionId) &&
                     mappedTransactionId > 0)
@@ -1035,15 +1122,23 @@ namespace Pulswerk.Drivers.Ocpp
                     }
                 }
 
-                // If unrestricted (16A), remove every profile this service owns.
+                int targetConnector = connectorId > 0 ? connectorId : 1;
+
+                if (maxCurrentAmps < DefaultMaxCurrentAmps)
+                {
+                    // Drop a lingering TxProfile (stackLevel 10) from a previous transaction so the
+                    // new, lower limit is not overridden by a stale profile.
+                    await ClearChargingProfileAsync(chargePointId, targetConnector, "TxProfile", 10);
+                }
+
+                // If unrestricted (16A), remove every profile this service owns on the exact
+                // connector where each profile was installed.
                 if (maxCurrentAmps >= DefaultMaxCurrentAmps)
                 {
                     await ClearChargingProfileAsync(chargePointId, 0, "ChargePointMaxProfile", 1);
-                    await ClearChargingProfileAsync(chargePointId, 0, "TxDefaultProfile", 1);
-                    await ClearChargingProfileAsync(chargePointId, 0, "TxProfile", 10);
+                    await ClearChargingProfileAsync(chargePointId, targetConnector, "TxDefaultProfile", 1);
+                    await ClearChargingProfileAsync(chargePointId, targetConnector, "TxProfile", 10);
                 }
-
-                int targetConnector = connectorId > 0 ? connectorId : 1;
 
                 // 1. Send ChargePointMaxProfile on connectorId: 0 (takes effect immediately across the hardware)
                 bool okMax = await SendChargingProfileMessageAsync(
@@ -1353,6 +1448,102 @@ namespace Pulswerk.Drivers.Ocpp
             {
                 // An exception escaping a Timer callback would terminate the process.
                 Log.Warning($"[OCPP] Watchdog iteration failed: {ex.Message}");
+            }
+        }
+
+        private void SaveBillingOcppMessage(
+            int? transactionId,
+            string chargePointId,
+            int connectorId,
+            string action,
+            string? messageId,
+            JsonElement payload,
+            string? signedData = null,
+            bool hasSignature = false)
+        {
+            if (_billingStore == null) return;
+            try
+            {
+                string rawPayload = payload.GetRawText();
+                _billingStore.RecordOcppBillingMessage(
+                    transactionId,
+                    chargePointId,
+                    connectorId,
+                    action,
+                    messageId,
+                    rawPayload,
+                    signedData,
+                    hasSignature);
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"[OCPP] [{chargePointId}] Failed to persist billing message '{action}': {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Extracts signed meter values (OCPP 1.6 <c>format: "SignedData"</c>, OCMF payloads,
+        /// or DataTransfer signature payloads) from an OCPP JSON payload.
+        /// </summary>
+        public static (string? SignedData, bool HasSignature) ExtractSignedData(JsonElement payload)
+        {
+            var signedEntries = new List<string>();
+            CollectSignedData(payload, signedEntries);
+            if (signedEntries.Count == 0)
+                return (null, false);
+            return (string.Join("\n\n", signedEntries), true);
+        }
+
+        private static void CollectSignedData(JsonElement element, List<string> results)
+        {
+            if (element.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in element.EnumerateArray())
+                    CollectSignedData(item, results);
+                return;
+            }
+
+            if (element.ValueKind != JsonValueKind.Object)
+                return;
+
+            // OCPP 1.6 SampledValue: { "format": "SignedData", "value": "OCMF|..." }
+            bool isSignedFormat = false;
+            if ((element.TryGetProperty("format", out var fmtProp) || element.TryGetProperty("Format", out fmtProp)) &&
+                fmtProp.ValueKind == JsonValueKind.String &&
+                string.Equals(fmtProp.GetString(), "SignedData", StringComparison.OrdinalIgnoreCase))
+            {
+                isSignedFormat = true;
+            }
+
+            if (isSignedFormat &&
+                (element.TryGetProperty("value", out var valProp) || element.TryGetProperty("Value", out valProp)) &&
+                valProp.ValueKind == JsonValueKind.String)
+            {
+                var v = valProp.GetString();
+                if (!string.IsNullOrWhiteSpace(v))
+                {
+                    results.Add(v);
+                    return;
+                }
+            }
+
+            // DataTransfer or arbitrary string property containing OCMF / signed receipt data
+            foreach (var prop in element.EnumerateObject())
+            {
+                if (prop.Value.ValueKind == JsonValueKind.String)
+                {
+                    var str = prop.Value.GetString();
+                    if (!string.IsNullOrWhiteSpace(str) &&
+                        (str.StartsWith("OCMF|", StringComparison.OrdinalIgnoreCase) ||
+                         str.Contains("\"SD\"", StringComparison.Ordinal) && str.Contains("\"SA\"", StringComparison.Ordinal)))
+                    {
+                        results.Add(str);
+                    }
+                }
+                else if (prop.Value.ValueKind == JsonValueKind.Object || prop.Value.ValueKind == JsonValueKind.Array)
+                {
+                    CollectSignedData(prop.Value, results);
+                }
             }
         }
 
