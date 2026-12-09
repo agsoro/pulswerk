@@ -214,6 +214,13 @@ namespace Pulswerk.Ems
         // ── Priority ──────────────────────────────────────────────────────────
         public int Priority { get; set; } = 1;
 
+        /// <summary>
+        /// True when this consumer is automatically managed from an OCPP wallbox device.
+        /// Managed wallbox consumers are added/removed automatically via config sync and
+        /// cannot be deleted manually from the EMS UI/API.
+        /// </summary>
+        public bool IsManagedWallbox { get; set; } = false;
+
         // ── Runtime Dynamic State ─────────────────────────────────────────────
         [JsonIgnore]
         public double ActualPowerKw { get; set; }
@@ -873,42 +880,76 @@ namespace Pulswerk.Ems
         }
 
         /// <summary>
-        /// Ensures every configured OCPP wallbox device has a corresponding EMS consumer
-        /// using the default wallbox profile (Priority 1, Base 4 kW, Optional 7 kW, Min 0 kW,
-        /// Standby 0 kW, Max 11 kW, Auto mode). Existing consumers matched by key prefix or ID
-        /// are left untouched so user customizations are preserved.
+        /// Synchronizes EMS consumers with configured OCPP wallbox devices:
+        /// <list type="bullet">
+        ///   <item>Adds missing OCPP wallboxes using the default profile (Priority 1, Base 4 kW, Optional 7 kW, Min 0 kW, Standby 0 kW, Max 11 kW, Auto mode).</item>
+        ///   <item>Marks existing consumers linked to a configured OCPP wallbox as <see cref="EnergyConsumer.IsManagedWallbox"/> while preserving user edits.</item>
+        ///   <item>Automatically removes wallbox consumers whose OCPP device is no longer configured.</item>
+        /// </list>
         /// </summary>
         public int SyncWallboxConsumers(IEnumerable<DeviceConfig>? devices)
         {
             if (devices == null) return 0;
 
-            int added = 0;
-            foreach (var dev in devices)
+            var ocppDevices = devices
+                .Where(d => d != null &&
+                            !string.IsNullOrWhiteSpace(d.Id) &&
+                            string.Equals(d.DeviceType, "ocpp", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            static bool MatchesWallboxDevice(EnergyConsumer c, string deviceId)
             {
-                if (dev == null ||
-                    string.IsNullOrWhiteSpace(dev.Id) ||
-                    !string.Equals(dev.DeviceType, "ocpp", StringComparison.OrdinalIgnoreCase))
+                string prefix = deviceId + "_";
+                string defaultId = $"wb-{deviceId.ToLowerInvariant()}";
+                return (!string.IsNullOrWhiteSpace(c.ForcePowerKey) && c.ForcePowerKey.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) ||
+                       (!string.IsNullOrWhiteSpace(c.ActualPowerKey) && c.ActualPowerKey.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) ||
+                       string.Equals(c.Id, deviceId, StringComparison.OrdinalIgnoreCase) ||
+                       string.Equals(c.Id, defaultId, StringComparison.OrdinalIgnoreCase);
+            }
+
+            static bool LooksLikeWallboxConsumer(EnergyConsumer c) =>
+                c.IsManagedWallbox ||
+                (!string.IsNullOrWhiteSpace(c.ForcePowerKey) && c.ForcePowerKey.EndsWith("_force_power", StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrWhiteSpace(c.Id) && c.Id.StartsWith("wb-", StringComparison.OrdinalIgnoreCase));
+
+            bool changed = false;
+
+            // 1. Mark existing consumers that match a configured OCPP wallbox, and remove stale wallbox consumers.
+            int removed = 0;
+            for (int i = Consumers.Count - 1; i >= 0; i--)
+            {
+                var c = Consumers[i];
+                bool matchesConfigured = ocppDevices.Any(d => MatchesWallboxDevice(c, d.Id));
+                if (matchesConfigured)
                 {
-                    continue;
+                    if (!c.IsManagedWallbox)
+                    {
+                        c.IsManagedWallbox = true;
+                        changed = true;
+                    }
                 }
+                else if (LooksLikeWallboxConsumer(c))
+                {
+                    Consumers.RemoveAt(i);
+                    removed++;
+                    changed = true;
+                }
+            }
 
-                string prefix = dev.Id + "_";
-                string defaultId = $"wb-{dev.Id.ToLowerInvariant()}";
-
-                bool exists = Consumers.Any(c =>
-                    (!string.IsNullOrWhiteSpace(c.ForcePowerKey) && c.ForcePowerKey.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) ||
-                    (!string.IsNullOrWhiteSpace(c.ActualPowerKey) && c.ActualPowerKey.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) ||
-                    string.Equals(c.Id, dev.Id, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(c.Id, defaultId, StringComparison.OrdinalIgnoreCase));
-
+            // 2. Add any newly configured OCPP wallbox devices.
+            int added = 0;
+            foreach (var dev in ocppDevices)
+            {
+                bool exists = Consumers.Any(c => MatchesWallboxDevice(c, dev.Id));
                 if (exists) continue;
 
                 Consumers.Add(new EnergyConsumer
                 {
-                    Id = defaultId,
+                    Id = $"wb-{dev.Id.ToLowerInvariant()}",
                     Name = string.IsNullOrWhiteSpace(dev.Name) ? $"Wallbox {dev.Id}" : dev.Name,
                     Mode = ConsumerControlMode.Auto,
                     Priority = 1,
+                    IsManagedWallbox = true,
                     BasePowerKw = 4.0,
                     HasOptionalTier = true,
                     MaxOptionalKw = 7.0,
@@ -919,16 +960,20 @@ namespace Pulswerk.Ems
                     ForcePowerKey = $"{dev.Id}_force_power"
                 });
                 added++;
+                changed = true;
             }
 
-            if (added > 0)
+            if (changed)
             {
                 if (_billingStore != null)
                 {
                     _billingStore.SetSetting("energy_consumers_config", JsonSerializer.Serialize(Consumers));
                 }
                 PublishTelemetries();
-                Log.Info($"[EnergyControl] Auto-added {added} OCPP wallbox consumer(s) to EMS.");
+                if (added > 0 || removed > 0)
+                {
+                    Log.Info($"[EnergyControl] Wallbox EMS sync: +{added} added, -{removed} removed.");
+                }
             }
 
             return added;

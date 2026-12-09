@@ -1443,16 +1443,18 @@ namespace Pulswerk.Core.Tests
                 Assert.Equal(1, added);
                 Assert.Equal(2, svc.Consumers.Count);
 
-                // Existing LP1 was not duplicated or overwritten
+                // Existing LP1 was not duplicated or overwritten, and is now marked as managed wallbox
                 var lp1 = Assert.Single(svc.Consumers, c => c.ForcePowerKey == "LP1_force_power");
                 Assert.Equal("Custom LP1", lp1.Name);
                 Assert.Equal(3, lp1.Priority);
+                Assert.True(lp1.IsManagedWallbox);
 
                 // New LP2 received exact default profile (Base 4, Opt 7, Min 0, Standby 0, Priority 1, Auto)
                 var lp2 = Assert.Single(svc.Consumers, c => c.ForcePowerKey == "LP2_force_power");
                 Assert.Equal("wb-lp2", lp2.Id);
                 Assert.Equal("Wallbox LP2", lp2.Name);
                 Assert.Equal(1, lp2.Priority);
+                Assert.True(lp2.IsManagedWallbox);
                 Assert.Equal(4.0, lp2.BasePowerKw);
                 Assert.True(lp2.HasOptionalTier);
                 Assert.Equal(7.0, lp2.MaxOptionalKw);
@@ -1465,6 +1467,26 @@ namespace Pulswerk.Core.Tests
 
                 // Re-running is idempotent
                 Assert.Equal(0, svc.SyncWallboxConsumers(devices));
+
+                // Add a non-wallbox consumer (e.g. heat pump) and remove LP2 from OCPP devices
+                svc.Consumers.Add(new EnergyConsumer
+                {
+                    Id = "hp-1",
+                    Name = "Heat Pump",
+                    HasOptionalTier = true,
+                    ActualPowerKey = "hp_power",
+                    ForcePowerKey = "hp_setpoint"
+                });
+                var reducedDevices = new List<Pulswerk.Core.DeviceConfig>
+                {
+                    new Pulswerk.Core.DeviceConfig("LP1", "Wallbox LP1", "ocpp")
+                };
+                svc.SyncWallboxConsumers(reducedDevices);
+
+                // LP2 is automatically removed, LP1 and Heat Pump remain
+                Assert.DoesNotContain(svc.Consumers, c => c.ForcePowerKey == "LP2_force_power");
+                Assert.Contains(svc.Consumers, c => c.ForcePowerKey == "LP1_force_power");
+                Assert.Contains(svc.Consumers, c => c.Id == "hp-1");
             }
             finally
             {

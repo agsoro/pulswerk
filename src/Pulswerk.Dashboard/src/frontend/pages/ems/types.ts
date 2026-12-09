@@ -12,6 +12,7 @@ export interface EnergyConsumer {
     actualPowerKey: string;
     forcePowerKey: string;
     priority: number;
+    isManagedWallbox?: boolean;
     actualPowerKw: number;
     isActivelyDemanding: boolean;
     allocatedOptionalKw: number;

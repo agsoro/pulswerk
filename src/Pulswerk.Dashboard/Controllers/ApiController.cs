@@ -1938,6 +1938,7 @@ namespace Pulswerk.Dashboard.Controllers
             if (idx >= 0)
             {
                 var prev = list[idx];
+                consumer.IsManagedWallbox = prev.IsManagedWallbox;
                 consumer.ActualPowerKw = prev.ActualPowerKw;
                 consumer.AllocatedOptionalKw = prev.AllocatedOptionalKw;
                 consumer.AllocatedPowerKw = prev.AllocatedPowerKw;
@@ -2020,6 +2021,23 @@ namespace Pulswerk.Dashboard.Controllers
             if (!DashboardAuth.CanEditConfig(HttpContext, serverCfg)) return StatusCode(403);
 
             var svc = EmsService.Instance;
+            var target = svc.Consumers.FirstOrDefault(c => c.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
+            if (target != null)
+            {
+                bool isOcppWallbox = target.IsManagedWallbox || _data.Config.Devices.Any(d =>
+                    d.DeviceType.Equals("ocpp", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(d.Id) &&
+                    ((!string.IsNullOrWhiteSpace(target.ForcePowerKey) && target.ForcePowerKey.StartsWith(d.Id + "_", StringComparison.OrdinalIgnoreCase)) ||
+                     (!string.IsNullOrWhiteSpace(target.ActualPowerKey) && target.ActualPowerKey.StartsWith(d.Id + "_", StringComparison.OrdinalIgnoreCase)) ||
+                     target.Id.Equals(d.Id, StringComparison.OrdinalIgnoreCase) ||
+                     target.Id.Equals($"wb-{d.Id}", StringComparison.OrdinalIgnoreCase)));
+
+                if (isOcppWallbox)
+                {
+                    return BadRequest("Wallbox consumers are managed automatically from the OCPP device configuration and cannot be deleted manually.");
+                }
+            }
+
             var list = svc.Consumers.Where(c => !c.Id.Equals(id, StringComparison.OrdinalIgnoreCase)).ToList();
             svc.SaveConfiguration(svc.Enabled, svc.SourcesConfig, list);
             return Ok(new { success = true });

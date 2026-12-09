@@ -5,6 +5,7 @@ import { formatKwh, getConsumerIconConfig, openTelemetryDetails } from './types'
 import type { ConsumerControlMode, EnergyConsumer, EnergySystemSnapshot } from './types';
 
 function isWallboxConsumer(c: EnergyConsumer): boolean {
+    if (c.isManagedWallbox) return true;
     const n = (c.name || '').toLowerCase();
     const id = (c.id || '').toLowerCase();
     const fk = (c.forcePowerKey || '').toLowerCase();
@@ -303,7 +304,7 @@ export function ConsumersSection({
                                             </button>
                                         </div>
 
-                                        {/* Edit / Delete */}
+                                        {/* Edit (wallbox consumers are added/removed automatically via OCPP config) */}
                                         <div class="flex items-center gap-1 shrink-0">
                                             <button
                                                 type="button"
@@ -312,14 +313,6 @@ export function ConsumersSection({
                                                 title={t('ems_edit_consumer')}
                                             >
                                                 <i class="fas fa-pencil-alt"></i>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                onClick={() => onDeleteConsumer(consumer.id, consumer.name)}
-                                                class="w-6 h-6 rounded-md bg-slate-800 hover:bg-rose-900/40 text-slate-400 hover:text-rose-400 flex items-center justify-center text-[0.65rem] transition-all"
-                                                title={t('ems_delete_consumer')}
-                                            >
-                                                <i class="fas fa-trash"></i>
                                             </button>
                                         </div>
                                     </div>
@@ -413,14 +406,16 @@ export function ConsumersSection({
                                 >
                                     <i class="fas fa-pencil-alt"></i>
                                 </button>
-                                <button
-                                    type="button"
-                                    onClick={() => onDeleteConsumer(consumer.id, consumer.name)}
-                                    class="w-7 h-7 rounded-lg bg-slate-800 hover:bg-rose-900/40 text-slate-400 hover:text-rose-400 flex items-center justify-center text-xs transition-all"
-                                    title={t('ems_delete_consumer')}
-                                >
-                                    <i class="fas fa-trash"></i>
-                                </button>
+                                {!isWallboxConsumer(consumer) && (
+                                    <button
+                                        type="button"
+                                        onClick={() => onDeleteConsumer(consumer.id, consumer.name)}
+                                        class="w-7 h-7 rounded-lg bg-slate-800 hover:bg-rose-900/40 text-slate-400 hover:text-rose-400 flex items-center justify-center text-xs transition-all"
+                                        title={t('ems_delete_consumer')}
+                                    >
+                                        <i class="fas fa-trash"></i>
+                                    </button>
+                                )}
                             </div>
                         </div>
 
